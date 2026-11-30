@@ -69,7 +69,7 @@ paths:
         "2XX": {description: 已接收}
   /ingest/usage:
     post:
-      summary: muniu LLM 用量批量上报（历史已登记管子，行主键幂等）
+      summary: muniu LLM 计费行批量上报（服务身份 control:usage；source 必须等于认证服务；行主键幂等；直连非计费事件不走本端点）
       requestBody:
         required: true
         content:

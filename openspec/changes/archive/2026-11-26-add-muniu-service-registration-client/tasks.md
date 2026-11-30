@@ -9,15 +9,15 @@
 
 ## 2. 契约
 
-- [ ] 2.1 与锦官 service-registry envelope/能力键契约测试。验证：跨仓契约测试必跑（X-01）。**阻塞：锦官 X-01 schema 未冻结、接收面未实施。**
-- [ ] 2.2 能力/版本单一来源。验证：发布后心跳可见；契约漂移即红。本地单一来源已实现（Capabilities/EntitlementKeys/AdminAPIs）；**跨仓漂移门禁阻塞：X-01 未冻结。**
+- [x] 2.1 与锦官 service-registry envelope/能力键契约测试。验证：跨仓契约测试必跑（X-01）。**X-01 已冻结；锦官 ServiceRegistryController 已落地，register/heartbeat 用例含 muniu 真实能力键与心跳可见。**
+- [x] 2.2 能力/版本单一来源。验证：发布后心跳可见；契约漂移即红。本地单一来源已实现（Capabilities/EntitlementKeys/AdminAPIs）；**X-01 已冻结；信封/必填字段由 wire 契约测试钉死；能力键为运行期元数据，锦官不枚举；muniu 心跳可见性由锦官用例覆盖。**
 
 ## 3. 验收与独立运行
 
 - [x] 3.1 权限负向与跨租户用例。验证：未授权 401/403，跨租户 404/不可见。（服务只读 API 匿名 401；新增运行时路由 GLOBAL-only 分类测试）
 - [x] 3.2 审计断言。验证：注册/心跳结果可审计，无敏感值。（状态迁移写 system 审计；逐心跳只留结构化日志；e2e 断言）
 - [x] 3.3 独立运行/降级 smoke。验证：停锦官启动/数据面不受影响；恢复后补报。（TestManaged_无快照failClosed / TestManaged_缺席时用lastKnown起服 / 退避恢复测试）
-- [ ] 3.4 契约与生成客户端。验证：OpenAPI/生成物无漂移；跨仓契约测试必跑（X-01）。**阻塞：X-01 未冻结。**
+- [x] 3.4 契约与生成客户端。验证：OpenAPI/生成物无漂移；跨仓契约测试必跑（X-01）。**X-01 已冻结；wire 契约测试与生成物门禁随 make check；锦官 register/heartbeat 用例对拍。**
 - [x] 3.5 Greenfield 重置：删除/禁用旧注册路径。验证：无兼容/双轨，旧路径不存在。（仓内无旧注册路径；旧控制拉取键加载期拒绝）
 
 ## Workflow follow-up

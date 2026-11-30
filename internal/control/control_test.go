@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"log/slog"
 	"math/big"
@@ -691,6 +692,11 @@ func TestUsageSink_本地落库与source(t *testing.T) {
 	var got atomic.Value
 	fail := atomic.Bool{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer token-0123456789abcdef" ||
+			r.Header.Get("X-Service-Id") != ServiceID {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		raw, _ := io.ReadAll(r.Body)
 		got.Store(string(raw))
 		if fail.Load() {
@@ -732,5 +738,88 @@ func TestUsageSink_本地落库与source(t *testing.T) {
 	}
 	if err := db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM usage_logs`).Scan(&n); err != nil || n != 2 {
 		t.Fatalf("远端失败也必须本地落库: n=%d err=%v", n, err)
+	}
+}
+
+func usageRow(id string) store.UsageRow {
+	return store.UsageRow{
+		ID: id, RequestID: "r-" + id, TenantID: "t1", APIKeyID: "k1", Provider: "p",
+		ModelAlias: "m", UpstreamModel: "u", Status: "ok", CostCredits: 5,
+		Currency: "CNY", LatencyTotalMs: 1, CreatedAt: time.Now().UTC(),
+	}
+}
+
+func TestUsageSink_2xx含待结算不重试且保留视觉tokens(t *testing.T) {
+	db := testDB(t)
+	var attempts atomic.Int64
+	var got atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		got.Store(string(raw))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"accepted":2,"skipped_insufficient":1}`))
+	}))
+	t.Cleanup(srv.Close)
+	client := NewClient(srv.URL, StaticToken("token-0123456789abcdef"), time.Second)
+	sink := NewUsageSink(context.Background(), db, client)
+	first := usageRow("w1")
+	first.VisionTokens = 9
+	second := usageRow("w2")
+	second.VisionTokens = 4
+	if err := sink.Write([]store.UsageRow{first, second}); err != nil {
+		t.Fatalf("2xx 含待结算行仍应视为投递成功: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if attempts.Load() != 1 {
+		t.Fatalf("2xx 不得制造传输重试: %d", attempts.Load())
+	}
+	var env struct {
+		SchemaVersion int              `json:"schema_version"`
+		Rows          []map[string]any `json:"rows"`
+	}
+	if err := json.Unmarshal([]byte(got.Load().(string)), &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.SchemaVersion != SchemaVersion || len(env.Rows) != 2 {
+		t.Fatalf("用量信封不符: %s", got.Load())
+	}
+	if env.Rows[0]["VisionTokens"] != float64(9) || env.Rows[1]["VisionTokens"] != float64(4) {
+		t.Fatalf("远端汇 JSON 往返须保留视觉 tokens: %s", got.Load())
+	}
+}
+
+func TestUsageSink_父ctx取消仍投递(t *testing.T) {
+	db := testDB(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	client := NewClient(srv.URL, StaticToken("token-0123456789abcdef"), time.Second)
+	sink := NewUsageSink(ctx, db, client)
+	if err := sink.Write([]store.UsageRow{usageRow("c1")}); err != nil {
+		t.Fatalf("父 ctx 取消不应阻断投递: %v", err)
+	}
+}
+
+func TestClient_Post304不算投递成功(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("应为 POST, got %s", r.Method)
+		}
+		w.WriteHeader(http.StatusNotModified)
+	}))
+	t.Cleanup(srv.Close)
+	client := NewClient(srv.URL, StaticToken("token-0123456789abcdef"), time.Second)
+	status, _, err := client.Post(context.Background(), client.Paths.Usage, map[string]any{"rows": []any{}})
+	if status != http.StatusNotModified {
+		t.Fatalf("应保留状态码: %d", status)
+	}
+	var statusErr *StatusError
+	if !errors.As(err, &statusErr) {
+		t.Fatalf("POST 304 必须按失败处理: %T %v", err, err)
 	}
 }

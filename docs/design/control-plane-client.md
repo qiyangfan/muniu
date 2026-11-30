@@ -105,8 +105,12 @@ service_api:
 
 - `metering.sink: control`(managed 缺省):先写本地 `usage_logs`,再以服务身份
   `POST /ingest/usage` `{"source":"muniu","schema_version":1,"rows":[UsageRow...]}`。
+  服务身份由控制面客户端统一注入 `Authorization` 与 `X-Service-Id`(local 回环
+  pre-shared;managed 为 Keycloak `control:usage`);锦官要求 `source` 等于认证服务。
 - 推送失败返回错误 → 计量管道整批落 `metering_buffer`,恢复后按序续传;行主键幂等。
-- LLM token/费用只由 muniu 产生;健康事件独立于计费行。
+- LLM **计费行**只由 muniu 产生并上报；直连生产方的 LLM 非计费观测事件由该生产方
+  经锦官 `/ingest/events` 上报，不进入 `usage_records`，muniu 不转发、不代报；
+  健康事件独立于计费行。
 
 ## 6. 跨服务命令
 

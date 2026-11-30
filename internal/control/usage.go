@@ -5,7 +5,6 @@ package control
 import (
 	"context"
 	"database/sql"
-	"fmt"
 
 	"github.com/solvela/muniu/internal/metering"
 	"github.com/solvela/muniu/internal/store"
@@ -28,17 +27,16 @@ func NewUsageSink(ctx context.Context, db *sql.DB, client *Client) *UsageSink {
 func (s *UsageSink) Name() string { return "control-plane-usage" }
 
 // Write 先本地落库（幂等），再推送控制面；任一失败交给管道缓冲重试。
+// 传输复用控制面客户端：服务身份、X-Service-Id、超时与错误语义与其它控制调用一致。
 func (s *UsageSink) Write(batch []store.UsageRow) error {
 	if err := s.Local.Write(batch); err != nil {
 		return err
 	}
-	token, err := s.Client.Token.Token(s.Ctx)
-	if err != nil {
-		return fmt.Errorf("control: 获取服务令牌失败: %w", err)
+	envelope := map[string]any{
+		"source":         ServiceID,
+		"schema_version": SchemaVersion,
+		"rows":           batch,
 	}
-	remote := &metering.IngestSink{
-		Ctx: s.Ctx, URL: s.Client.BaseURL + s.Client.Paths.Usage, Token: token,
-		Source: ServiceID, SchemaVersion: SchemaVersion,
-	}
-	return remote.Write(batch)
+	_, _, err := s.Client.Post(s.Ctx, s.Client.Paths.Usage, envelope)
+	return err
 }

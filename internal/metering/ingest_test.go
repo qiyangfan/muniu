@@ -1,15 +1,13 @@
-// ingest 汇传输边界测试：
-// ① 2xx 表示用量已持久接收，即使响应体包含待结算统计也不重试——
-// 不解析、不转网络重试、不落缓冲，补账归控制面；
-// ② 控制面持久接收批内前缀后存储故障回 5xx——网关整批保留并按原用量 ID 续传，
-// 对侧按同一 ID 幂等去重，重复投递不重复计费。
-// 钱包余额/账本状态仅作测试上下文，网关不消费任何财务字段。
+// 管道投递边界：控制面持久接收批内前缀后存储故障回 5xx——网关整批保留并按原用量 ID
+// 续传，对侧按同一 ID 幂等去重，重复投递不重复计费；计费去重仅作测试上下文。
 package metering
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -31,8 +29,6 @@ type fakeControlPlane struct {
 	persisted     map[string]bool
 	billed        map[string]int
 	requestIDSeqs [][]string // 每次请求收到的用量 ID 序列，断言重放不换 ID。
-	visionTokens  []int64
-	alwaysSkipped bool // 2xx 响应体携带 skipped_insufficient>0，模拟钱包待结算上下文。
 }
 
 func newFakeControlPlane(failFirstN, persistPrefix int) *fakeControlPlane {
@@ -59,7 +55,6 @@ func (f *fakeControlPlane) handler() http.Handler {
 		ids := make([]string, 0, len(req.Rows))
 		for _, row := range req.Rows {
 			ids = append(ids, row.ID)
-			f.visionTokens = append(f.visionTokens, row.VisionTokens)
 		}
 		f.requestIDSeqs = append(f.requestIDSeqs, ids)
 
@@ -79,17 +74,7 @@ func (f *fakeControlPlane) handler() http.Handler {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		// 2xx 表示整批已持久接收；欠费行如实计入 skipped_insufficient，钱包待结算，
-		// 不改变 HTTP 语义——网关据此结束投递，补账由控制面恢复任务完成。
-		skipped := 0
-		if f.alwaysSkipped && len(req.Rows) > 0 {
-			skipped = 1
-		}
-		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"accepted": len(req.Rows), "replayed": 0, "skipped_insufficient": skipped,
-		})
 	})
 }
 
@@ -109,30 +94,35 @@ func openIngestDB(t *testing.T) *sql.DB {
 	return db
 }
 
-func TestIngestSink_2xx待结算不制造传输重试(t *testing.T) {
-	cp := newFakeControlPlane(0, 0)
-	cp.alwaysSkipped = true // 控制面已持久接收，部分行因余额不足进入待结算。
-	srv := httptest.NewServer(cp.handler())
-	t.Cleanup(srv.Close)
+// testSink 管道测试替身：只投递行体 {"rows":[...]}（不模拟 source/schema 信封），
+// 只关心状态码。
+type testSink struct {
+	ctx context.Context
+	url string
+}
 
-	sink := &IngestSink{Ctx: context.Background(), URL: srv.URL}
-	first := row("w1")
-	first.VisionTokens = 9
-	if err := sink.Write([]store.UsageRow{first, row("w2")}); err != nil {
-		t.Fatalf("2xx 含待结算行仍应视为投递成功: %v", err)
+func (s *testSink) Name() string { return "test-http" }
+
+func (s *testSink) Write(batch []store.UsageRow) error {
+	body, err := json.Marshal(map[string]any{"rows": batch})
+	if err != nil {
+		return err
 	}
-	// 不重试、不改判网络失败：静默一个投递周期后请求次数仍为 1。
-	time.Sleep(150 * time.Millisecond)
-	attempts, _, _, persisted := cp.snapshot()
-	if attempts != 1 {
-		t.Fatalf("待结算不制造传输重试,请求应恰 1 次,实际 %d", attempts)
+	req, err := http.NewRequestWithContext(
+		context.WithoutCancel(s.ctx), http.MethodPost, s.url, bytes.NewReader(body))
+	if err != nil {
+		return err
 	}
-	if len(persisted) != 2 {
-		t.Fatalf("控制面应已持久接收整批: %v", persisted)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return err
 	}
-	if len(cp.visionTokens) != 2 || cp.visionTokens[0] != 9 || cp.visionTokens[1] != 4 {
-		t.Fatalf("远端汇 JSON 往返须保留视觉 tokens: %v", cp.visionTokens)
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("test sink 状态 %d", resp.StatusCode)
 	}
+	return nil
 }
 
 func TestPipeline_前缀已接收后5xx整批按原ID续传(t *testing.T) {
@@ -147,7 +137,7 @@ func TestPipeline_前缀已接收后5xx整批按原ID续传(t *testing.T) {
 
 	p := NewPipeline(context.Background(), db, Options{
 		Capacity: 64, Interval: 50 * time.Millisecond, Batch: 2,
-		Remote: &IngestSink{Ctx: context.Background(), URL: srv.URL}, Buffer: NewBufferStore(context.Background(), db, 100),
+		Remote: &testSink{ctx: context.Background(), url: srv.URL}, Buffer: NewBufferStore(context.Background(), db, 100),
 	}, nil)
 	p.Submit(row("p1"))
 	p.Submit(row("p2"))
@@ -204,18 +194,5 @@ func TestPipeline_前缀已接收后5xx整批按原ID续传(t *testing.T) {
 	}
 	if len(persisted) != 2 {
 		t.Fatalf("最终应完整接收两行: %v", persisted)
-	}
-}
-
-// 父 ctx 取消(进程退出)不应阻断投递:排干期由单批 15s 超时兜底,而非随生命周期立即失败。
-func TestIngestSink_父ctx取消仍投递(t *testing.T) {
-	cp := newFakeControlPlane(0, 0)
-	srv := httptest.NewServer(cp.handler())
-	t.Cleanup(srv.Close)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	sink := &IngestSink{Ctx: ctx, URL: srv.URL}
-	if err := sink.Write([]store.UsageRow{row("c1")}); err != nil {
-		t.Fatalf("父 ctx 取消不应阻断投递: %v", err)
 	}
 }

@@ -17,7 +17,7 @@
 - [x] 3.1 权限负向与跨租户用例。验证：未授权 401/403，跨租户 404/不可见。（admin scope 既有测试 + 服务只读 API 401）
 - [x] 3.2 审计断言。验证：每次写操作有审计记录；普通列表只读不写审计；敏感详情/导出按审计策略。（快照应用 system 审计；admin 中间件既有非 GET 审计）
 - [x] 3.3 独立运行/降级 smoke。验证：停掉管理面或其他仓，本服务核心流程不受影响；管理面停服仅局部不可用。（last-known/无快照 fail-closed 两组 e2e）
-- [ ] 3.4 契约与生成客户端。验证：OpenAPI/生成物无漂移；跨仓契约测试必跑（X-01）。**阻塞：X-01 未冻结；本仓 OpenAPI 与生成类型已同步。**
+- [x] 3.4 契约与生成客户端。验证：OpenAPI/生成物无漂移；跨仓契约测试必跑（X-01）。**X-01 已冻结；本仓 OpenAPI 与生成类型已同步；wire 契约测试与锦官快照用例（kongming 验签、muniu 快照字段）为证。**
 - [x] 3.5 Greenfield 重置。验证：无兼容/双轨分支。（旧 pricing/topology/revocations/ingest 配置键加载期拒绝；managed 本地共享控制写入口关闭）
 
 ## Workflow follow-up

@@ -3,13 +3,8 @@
 package metering
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
-	"fmt"
-	"net/http"
-	"time"
 
 	"github.com/solvela/muniu/internal/store"
 )
@@ -38,61 +33,6 @@ func (s *LocalSink) Name() string { return "local-sqlite" }
 // Write 单事务批量落库，OR IGNORE 幂等。
 func (s *LocalSink) Write(batch []store.UsageRow) error {
 	return store.InsertUsageBatch(s.ctx, s.db, batch)
-}
-
-// defaultIngestClient 进程级共享以复用连接；批量投递是 500ms 级节奏，逐批新建徒增握手。
-var defaultIngestClient = &http.Client{Timeout: 10 * time.Second}
-
-// IngestSink 控制面 ingest 汇：POST JSON 批量；非 2xx 或网络失败整批报错，调用方落本地缓冲。
-type IngestSink struct {
-	Ctx   context.Context
-	URL   string
-	Token string
-	// Source/SchemaVersion 控制面来源信封；空 Source 保持旧 {"rows"} 形态。
-	Source        string
-	SchemaVersion int
-	// Client 可注入以便测试；nil 用共享默认超时客户端。
-	Client *http.Client
-}
-
-// Name 汇名。
-func (s *IngestSink) Name() string { return "control-plane-ingest" }
-
-// Write 批量投递。
-func (s *IngestSink) Write(batch []store.UsageRow) error {
-	envelope := map[string]any{"rows": batch}
-	if s.Source != "" {
-		envelope["source"] = s.Source
-		envelope["schema_version"] = s.SchemaVersion
-	}
-	body, err := json.Marshal(envelope)
-	if err != nil {
-		return fmt.Errorf("metering: 序列化投递批次: %w", err)
-	}
-	client := s.Client
-	if client == nil {
-		client = defaultIngestClient
-	}
-	// 单批超时兜底即可：退出信号不应把排干中的在途批次立即判死。
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.Ctx), 15*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.URL, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("metering: 构造投递请求: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if s.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+s.Token)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("metering: ingest 投递失败: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return fmt.Errorf("metering: ingest 投递状态 %d", resp.StatusCode)
-	}
-	return nil
 }
 
 // BufferStore 缓冲仓储接口，由 store 的 SQLite 实现承载；解耦便于测试。

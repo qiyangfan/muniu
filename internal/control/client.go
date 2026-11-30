@@ -84,6 +84,11 @@ func (c *Client) Get(ctx context.Context, path string, headers map[string]string
 // Post 发起 JSON POST。
 func (c *Client) Post(ctx context.Context, path string, body any) (int, []byte, error) {
 	status, _, raw, err := c.do(ctx, http.MethodPost, path, body, nil)
+	// 304 只对带条件头的 GET 有意义；POST 收到 304 不是成功响应，按失败处理，
+	// 避免调用方把未完成的请求误判为成功。
+	if err == nil && status == http.StatusNotModified {
+		err = &StatusError{Status: status}
+	}
 	return status, raw, err
 }
 

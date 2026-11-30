@@ -71,7 +71,8 @@ func (c *controlPlaneServer) sign(body []byte) string {
 }
 
 func (c *controlPlaneServer) handle(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Authorization") != "Bearer "+managedServiceToken {
+	if r.Header.Get("Authorization") != "Bearer "+managedServiceToken ||
+		r.Header.Get("X-Service-Id") != "muniu" {
 		c.authMissing.Store(true)
 		w.WriteHeader(http.StatusUnauthorized)
 		return
@@ -96,6 +97,16 @@ func (c *controlPlaneServer) handle(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case r.URL.Path == "/ingest/usage":
 		raw, _ := io.ReadAll(r.Body)
+		var envelope struct {
+			Source        string            `json:"source"`
+			SchemaVersion int               `json:"schema_version"`
+			Rows          []json.RawMessage `json:"rows"`
+		}
+		if json.Unmarshal(raw, &envelope) != nil || envelope.Source != "muniu" ||
+			envelope.SchemaVersion != 1 || len(envelope.Rows) == 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		c.usage.Store(string(raw))
 		w.WriteHeader(http.StatusNoContent)
 	case r.URL.Path == "/control/v1/commands/claim":
