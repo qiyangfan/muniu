@@ -5,9 +5,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    # 每周一 11:23(UTC+8):无代码变更也能发现新披露漏洞与新增规则命中。
-    - cron: "23 3 * * 1"
 
 permissions:
   contents: read

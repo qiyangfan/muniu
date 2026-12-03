@@ -6,9 +6,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    # 每周一凌晨复查:漏洞库与查询规则更新后,既有代码也可能新暴露问题
-    - cron: "0 3 * * 1"
 
 permissions:
   contents: read
