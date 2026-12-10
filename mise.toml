@@ -1,6 +1,8 @@
 # 本地工具链版本由 mise 管理；运行 `mise install` 安装。
 [tools]
 go = "1.27"
-"aqua:golangci/golangci-lint" = "2.15"
+# 2.15.0 官方二进制用 Go 1.27.0 构建，读不了 Go 1.27.4 编译器产出的类型信息（导出数据格式版本 5），
+# typecheck 会整包报错；版本须随 go.mod 的 Go 版本一起升，保证二进制不早于 go.mod 所要求的 Go 构建。
+"aqua:golangci/golangci-lint" = "2.16"
 # pnpm 版本也须与 web/package.json 的 packageManager 字段一致。
 pnpm = "12.14"
