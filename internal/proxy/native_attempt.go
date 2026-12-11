@@ -44,6 +44,7 @@ func (p *Proxy) attemptNativeNonStream(w http.ResponseWriter, r *http.Request,
 		return p.classifyTransportErr(w, r, err, &firstTokFired, m)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	p.captureQuotaHeaders(m, resp)
 
 	if resp.StatusCode != http.StatusOK {
 		return p.nativeNon2xx(w, r, ad, m, resp)
@@ -118,6 +119,7 @@ func (p *Proxy) attemptNativeStream(w http.ResponseWriter, r *http.Request, upst
 		return p.classifyTransportErr(w, r, err, &firstTokFired, m)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	p.captureQuotaHeaders(m, resp)
 
 	if resp.StatusCode != http.StatusOK {
 		// 流未开始：读错误体归类，换道类交循环，不换道类由循环透传原样信封

@@ -10,7 +10,8 @@ check: vet lint deadcode licenses secrets doclink infra-lint tidy-check web-chec
 .PHONY: web-check
 web-check:
 	@command -v pnpm >/dev/null 2>&1 || { echo "[web-check] pnpm 未安装,跳过控制台门禁"; exit 0; }
-	cd web && pnpm install --frozen-lockfile >/dev/null && pnpm typecheck && pnpm lint && pnpm lint:css && pnpm knip && pnpm test && pnpm format:check && node ../scripts/weblicensecheck.mjs && pnpm generate:api && git diff --exit-code -- src/lib/api-types.d.ts && pnpm exec vite build --outDir /tmp/dist-check --emptyOutDir && pnpm e2e && SIZE_DIR=/tmp/dist-check pnpm size
+	# 契约类型在临时文件重生并与工作区生成物比对;不能以 git diff 判漂移,否则合法的 OpenAPI + 类型配套修改在未暂存时必然误报。
+	cd web && pnpm install --frozen-lockfile >/dev/null && pnpm typecheck && pnpm lint && pnpm lint:css && pnpm knip && pnpm test && pnpm format:check && node ../scripts/weblicensecheck.mjs && api_types_tmp=$$(mktemp) && trap 'rm -f "$$api_types_tmp"' EXIT && pnpm exec openapi-typescript ../contracts/openapi.yaml -o "$$api_types_tmp" && { cmp -s src/lib/api-types.d.ts "$$api_types_tmp" || { diff -u src/lib/api-types.d.ts "$$api_types_tmp"; exit 1; }; } && pnpm exec vite build --outDir /tmp/dist-check --emptyOutDir && pnpm e2e && SIZE_DIR=/tmp/dist-check pnpm size
 
 ## web-build: 构建控制台产物到 web/dist(嵌入二进制)
 .PHONY: web-build

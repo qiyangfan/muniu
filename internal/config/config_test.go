@@ -1327,3 +1327,87 @@ model_routes:
 		t.Fatalf("负值应拒绝: %v", err)
 	}
 }
+
+func TestQuotaStrategyViolations_值域与配对(t *testing.T) {
+	// 非法 kind:值域文案与清单同源渲染,拒绝文案必须列全
+	bad := []Provider{{Name: "g", Adapter: "openai", Quota: &ProviderQuota{Kind: "codex"}}}
+	vs := QuotaStrategyViolations(bad)
+	if len(vs) == 0 || !strings.Contains(vs[0], "quota.kind 非法") {
+		t.Fatalf("非法 quota kind 应报违规: %v", vs)
+	}
+	for _, want := range []string{"none", "claude-oauth", "glm-plan", "minimax-plan", "mimo-plan", "opencode-go", "volc-ark"} {
+		if !strings.Contains(vs[0], want) {
+			t.Fatalf("值域文案缺 %s: %s", want, vs[0])
+		}
+	}
+	// claude-oauth 配对:仅 auth: oauth 的 anthropic 渠道可声明
+	bearer := []Provider{{Name: "c", Adapter: "anthropic", Auth: adapter.AuthBearer,
+		Quota: &ProviderQuota{Kind: QuotaKindClaudeOAuth}}}
+	vs = QuotaStrategyViolations(bearer)
+	if len(vs) == 0 || !strings.Contains(strings.Join(vs, ";"), "auth: oauth") {
+		t.Fatalf("bearer 渠道声明 claude-oauth 应报配对违规: %v", vs)
+	}
+	// bearer 系逐 key 源不得声明在 oauth 渠道
+	oauthCh := []Provider{{Name: "c", Adapter: "anthropic", Auth: adapter.AuthOAuth,
+		Quota: &ProviderQuota{Kind: QuotaKindGLMPlan}}}
+	vs = QuotaStrategyViolations(oauthCh)
+	if len(vs) == 0 || !strings.Contains(strings.Join(vs, ";"), "oauth 渠道不可声明") {
+		t.Fatalf("oauth 渠道声明 bearer 系 kind 应被拒: %v", vs)
+	}
+	// volc-ark 账户级源须声明 Access-Key 凭据引用
+	noAK := []Provider{{Name: "v", Adapter: "openai", Quota: &ProviderQuota{Kind: QuotaKindVolcArk}}}
+	vs = QuotaStrategyViolations(noAK)
+	if len(vs) == 0 || !strings.Contains(strings.Join(vs, ";"), "access_key_env") {
+		t.Fatalf("volc-ark 缺 access_key_env 应被拒: %v", vs)
+	}
+	// 非法 key_strategy
+	badSt := []Provider{{Name: "s", Adapter: "openai", KeyStrategy: "fastest"}}
+	vs = QuotaStrategyViolations(badSt)
+	if len(vs) == 0 || !strings.Contains(vs[0], "key_strategy 非法") || !strings.Contains(vs[0], "soonest_reset") {
+		t.Fatalf("非法 key_strategy 应报违规并列全值域: %v", vs)
+	}
+	// 合法形态零违规
+	ok := []Provider{
+		{Name: "c", Adapter: "anthropic", Auth: adapter.AuthOAuth,
+			Quota: &ProviderQuota{Kind: QuotaKindClaudeOAuth}, KeyStrategy: KeyStrategySoonestReset},
+		{Name: "g", Adapter: "openai",
+			Quota: &ProviderQuota{Kind: QuotaKindGLMPlan}, KeyStrategy: KeyStrategyRemaining},
+		{Name: "v", Adapter: "openai",
+			Quota: &ProviderQuota{Kind: QuotaKindVolcArk, AccessKeyEnv: "VOLC_AK", SecretKeyEnv: "VOLC_SK"}},
+		{Name: "p", Adapter: "openai", KeyStrategy: KeyStrategySequential},
+	}
+	if vs = QuotaStrategyViolations(ok); len(vs) != 0 {
+		t.Fatalf("合法声明应零违规: %v", vs)
+	}
+}
+
+func TestLoad_quota声明非法加载期拒绝(t *testing.T) {
+	_, err := Load(writeTemp(t, `
+providers:
+  - { name: g, adapter: openai, base_url: "https://api.g.com", keys: [{ env: K1 }], weight: 1,
+      quota: { kind: codex } }
+model_routes:
+  a:
+    - { provider: g, model: m, priority: 0 }
+`))
+	if err == nil || !strings.Contains(err.Error(), "quota.kind 非法") {
+		t.Fatalf("YAML 源非法 quota kind 应加载期拒绝: %v", err)
+	}
+	// 配对错误同源拒绝:bearer anthropic 声明 claude-oauth
+	_, err = Load(writeTemp(t, `
+providers:
+  - name: c
+    adapter: anthropic
+    base_url: "https://api.c.com"
+    auth: bearer
+    keys: [{ env: K1 }]
+    weight: 1
+    quota: { kind: claude-oauth }
+model_routes:
+  a:
+    - { provider: c, model: m, priority: 0 }
+`))
+	if err == nil || !strings.Contains(err.Error(), "auth: oauth") {
+		t.Fatalf("bearer anthropic 声明 claude-oauth 应加载期拒绝: %v", err)
+	}
+}

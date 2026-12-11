@@ -322,7 +322,13 @@ func (a *snapshotApplier) prepareTopology(t *control.Topology) (*proxy.PreparedT
 			Name: p.Name, Adapter: p.Adapter, BaseURL: p.BaseURL, Auth: p.Auth,
 			NativeMultimodalEmbeddingsURL: p.NativeMultimodalEmbeddingsURL,
 			Keys:                          keys, Weight: p.Weight, Priority: p.Priority,
+			KeyStrategy: p.KeyStrategy,
 		})
+		if p.Quota != nil {
+			providers[len(providers)-1].Quota = &config.ProviderQuota{
+				Kind: p.Quota.Kind, AccessKeyEnv: p.Quota.AccessKeyEnv, SecretKeyEnv: p.Quota.SecretKeyEnv,
+			}
+		}
 	}
 	routes := make(map[string][]config.Candidate, len(t.ModelRoutes))
 	for alias, cands := range t.ModelRoutes {

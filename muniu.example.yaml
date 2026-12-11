@@ -267,6 +267,30 @@ pricing:
 #       free_probe: false     # 渠道级退订免费探针
 #       probe_model: up-a     # 声明即启用付费推理探针(企业按需;个人项目零付费)
 
+# 上游套餐额度观测与号池调度策略(ADR-0029):quota 声明渠道的窗口额度(剩余百分比+重置时刻)
+# 入档;仅约束模型推理的共享窗口支撑 remaining/soonest_reset 与订阅 429 证据冷却;key_strategy 声明 Pick 次序。
+# 未声明的渠道零行为(零请求/零落库/零捕获,调度与现状逐字节一致)。
+# quota.kind 值域(配对校验加载期拒绝): none(缺省)|claude-oauth|glm-plan|minimax-plan|mimo-plan|opencode-go|volc-ark
+#   claude-oauth  仅 auth: oauth 的 anthropic 渠道;被动捕获 anthropic-ratelimit-unified-* 响应头,零额外请求
+#   glm-plan      智谱 Coding Plan 逐 key 查询(open.bigmodel.cn / api.z.ai 同路径;裸 Authorization 值)
+#   minimax-plan  MiniMax Token Plan 逐 key 查询(`/v1/token_plan/remains`;shape 失败回退官方 backend 路径)
+#   mimo-plan     小米 MiMo Token Plan 逐 key 查询(套餐 credits 余量;钱包余额归 balance 域,不在此查)
+#   opencode-go   OpenCode Go 逐 key 查询(rolling/weekly/monthly 三窗口)
+#   volc-ark      火山方舟 AgentPlan 账户级查询(GetAFPUsage,四滚动窗口;须 Access-Key)
+# key_strategy 值域: weighted(缺省,现状 smooth WRR 逐字节不变)|sequential(按序用完,恢复回队首)|
+#   least_used(归因已结算消耗最少优先)|remaining(共享窗口余量高者优先,余额代理兜底)|
+#   soonest_reset(最早未来重置窗口先用)
+# 渠道级声明示例(挂到对应 provider 下):
+#     quota:
+#       kind: glm-plan                        # 逐 key bearer 源,凭据即渠道自身 key
+#     quota:
+#       kind: claude-oauth                    # 须与 auth: oauth 配对
+#     quota:
+#       kind: volc-ark                        # 账户级源,凭据声明在 quota 段内
+#       access_key_env: VOLC_ACCESS_KEY_ID    # 只写环境变量名,建议只授账务/套餐只读权限
+#       secret_key_env: VOLC_ACCESS_KEY_SECRET
+#     key_strategy: remaining                 # 缺省 weighted;策略只改 Pick 排序,冷却/failover 语义不变
+
 # 语义缓存默认关闭；启用时还需打开租户开关。
 # embedding_model 必须已配置在 model_routes 中。
 # semantic:

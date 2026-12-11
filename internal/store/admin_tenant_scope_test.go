@@ -74,6 +74,8 @@ func TestMigration0023_升级backfill存量GLOBAL(t *testing.T) {
 			cool_until TEXT NOT NULL, consec INTEGER NOT NULL DEFAULT 0,
 			ev_seq INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
 			PRIMARY KEY (provider, key_id))`,
+		// usage_logs 在真实 v22 库中由 0001 建,0027 归因列迁移依赖;假旧库须同构
+		`CREATE TABLE usage_logs (id TEXT PRIMARY KEY, provider TEXT, created_at TEXT)`,
 	}
 	for v := 1; v <= 22; v++ {
 		stmts = append(stmts, fmt.Sprintf(
@@ -109,8 +111,8 @@ func TestMigration0023_升级backfill存量GLOBAL(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&maxVersion); err != nil {
 		t.Fatal(err)
 	}
-	if maxVersion != 25 {
-		t.Fatalf("迁移账应推进到 25,实际 %d", maxVersion)
+	if maxVersion != 27 {
+		t.Fatalf("迁移账应推进到 27,实际 %d", maxVersion)
 	}
 }
 

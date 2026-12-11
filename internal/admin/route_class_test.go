@@ -34,6 +34,7 @@ func TestAdminRouteTable_分类覆全且显式(t *testing.T) {
 		"GET /admin/v1/plugins":                      routeGlobalOnly,
 		"PUT /admin/v1/plugins/{name}":               routeGlobalOnly,
 		"PATCH /admin/v1/plugins/{name}":             routeGlobalOnly,
+		"GET /admin/v1/quotas":                       routeGlobalOnly,
 		"GET /admin/v1/balances":                     routeGlobalOnly,
 		"POST /admin/v1/balances/{provider}/manual":  routeGlobalOnly,
 		"POST /admin/v1/balances/{provider}/refresh": routeGlobalOnly,

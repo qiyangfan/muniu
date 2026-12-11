@@ -1,10 +1,13 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -369,5 +372,204 @@ func TestReplaceTopology_auth共享校验拒绝(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "账号引用重复") {
 		t.Fatalf("重复账号引用拓扑应被拒: %v", err)
+	}
+}
+
+func TestReplaceTopology_quota声明校验拒绝(t *testing.T) {
+	// quota/key_strategy 声明共享校验两源同判钉子:控制面拓扑载荷不经 YAML 校验,
+	// 缺此门则值域契约只在文件源生效(与 auth 共享校验同因)
+	reg := adapter.NewRegistry()
+	p := New(Config{Registry: reg, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Timeouts: defTimeouts()})
+	build := func(prov config.Provider) (*keypool.Pool, adapter.Adapter, error) {
+		return keypool.NewPool(nil), adapter.NewOpenAI(prov.BaseURL, "k"), nil
+	}
+	// 非法 quota kind
+	_, err := p.ReplaceTopology(Config{
+		Providers: []config.Provider{{Name: "bad", Adapter: "openai", BaseURL: "https://u",
+			Keys: []config.KeyRef{{Env: "K", Weight: 1}}, Quota: &config.ProviderQuota{Kind: "codex"}}},
+		Routes: map[string][]config.Candidate{
+			"a": {{Provider: "bad", Model: "m", Priority: 0}},
+		},
+	}, build)
+	if err == nil || !strings.Contains(err.Error(), "quota 声明非法") {
+		t.Fatalf("控制面拓扑非法 quota kind 应被拒: %v", err)
+	}
+	// 配对错误:bearer anthropic 声明 claude-oauth
+	_, err = p.ReplaceTopology(Config{
+		Providers: []config.Provider{{Name: "bad", Adapter: "anthropic", BaseURL: "https://u",
+			Auth: adapter.AuthBearer, Keys: []config.KeyRef{{Env: "K", Weight: 1}},
+			Quota: &config.ProviderQuota{Kind: config.QuotaKindClaudeOAuth}}},
+		Routes: map[string][]config.Candidate{
+			"a": {{Provider: "bad", Model: "m", Priority: 0}},
+		},
+	}, build)
+	if err == nil || !strings.Contains(err.Error(), "auth: oauth") {
+		t.Fatalf("控制面拓扑 quota 配对错误应被拒: %v", err)
+	}
+	// 非法 key_strategy
+	_, err = p.ReplaceTopology(Config{
+		Providers: []config.Provider{{Name: "bad", Adapter: "openai", BaseURL: "https://u",
+			Keys: []config.KeyRef{{Env: "K", Weight: 1}}, KeyStrategy: "fastest"}},
+		Routes: map[string][]config.Candidate{
+			"a": {{Provider: "bad", Model: "m", Priority: 0}},
+		},
+	}, build)
+	if err == nil || !strings.Contains(err.Error(), "key_strategy 非法") {
+		t.Fatalf("控制面拓扑非法 key_strategy 应被拒: %v", err)
+	}
+}
+
+func TestQuotaPassiveCapture_仅接受2xx响应(t *testing.T) {
+	calls := 0
+	p := &Proxy{}
+	m := &meterState{quotaCapture: func(http.Header) { calls++ }}
+	for _, status := range []int{http.StatusOK, http.StatusCreated, 299} {
+		h := make(http.Header)
+		h.Set("anthropic-ratelimit-unified-status", "allowed")
+		p.captureQuotaHeaders(m, &http.Response{StatusCode: status, Header: h})
+	}
+	if calls != 3 {
+		t.Fatalf("所有 2xx 响应的额度头都应捕获: calls=%d", calls)
+	}
+	for _, status := range []int{199, http.StatusMultipleChoices, http.StatusBadRequest} {
+		h := make(http.Header)
+		h.Set("anthropic-ratelimit-unified-status", "allowed")
+		p.captureQuotaHeaders(m, &http.Response{StatusCode: status, Header: h})
+	}
+	if calls != 3 {
+		t.Fatalf("非 2xx 响应不得捕获额度头: calls=%d", calls)
+	}
+}
+
+func TestQuotaPassiveCapture_oauth渠道头捕获(t *testing.T) {
+	// ADR-0029 被动捕获:claude-oauth 渠道 2xx 响应头经观察者入池;捕获零响应字节改动、
+	// 头缺失零调用、非声明渠道零调用
+	reg := adapter.NewRegistry()
+	headers := map[string]string{
+		"anthropic-ratelimit-unified-status":         "allowed",
+		"anthropic-ratelimit-unified-5h-utilization": "0.07",
+		"anthropic-ratelimit-unified-5h-reset":       "1774933200",
+		"anthropic-ratelimit-unified-7d-utilization": "0.53",
+		"anthropic-ratelimit-unified-7d-reset":       "1775400000",
+	}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		for k, v := range headers {
+			w.Header().Set(k, v)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	t.Cleanup(up.Close)
+	reg.Register("cl", adapter.NewOpenAI(up.URL, ""))
+	type capture struct {
+		provider, keyID string
+		have            bool
+		status          string
+	}
+	var got capture
+	pool := keypool.NewPool([]keypool.KeyInput{{ID: "acc-1", Value: "at", Weight: 1}})
+	p := New(Config{
+		Registry: reg,
+		Providers: []config.Provider{{
+			Name: "cl", Adapter: "anthropic", BaseURL: up.URL, Auth: adapter.AuthOAuth,
+			Keys:  []config.KeyRef{{Account: "acc-1", Weight: 1}},
+			Quota: &config.ProviderQuota{Kind: config.QuotaKindClaudeOAuth},
+		}},
+		Routes: map[string][]config.Candidate{
+			"emb": {{Provider: "cl", Model: "m", Priority: 0}},
+		},
+		Timeouts: defTimeouts(),
+		Pools:    map[string]*keypool.Pool{"cl": pool},
+		QuotaHeaders: func(provider, _, _ string, keyID string, h http.Header) {
+			got = capture{provider: provider, keyID: keyID, have: true, status: h.Get("anthropic-ratelimit-unified-status")}
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	ts := httptest.NewServer(p.Handler())
+	t.Cleanup(ts.Close)
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		ts.URL+"/v1/chat/completions", strings.NewReader(`{"model":"emb","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	// 响应字节零改动(unified 头只观察不透传给客户端也不改 body)
+	if resp.Header.Get("anthropic-ratelimit-unified-5h-utilization") != "" {
+		t.Fatal("网关不得向客户端透传 unified 头")
+	}
+	if string(b) != `{"id":"1","choices":[{"message":{"role":"assistant","content":"ok"}}]}` {
+		t.Fatalf("捕获逻辑不得改变客户端响应体字节: %s", b)
+	}
+	// 捕获发生且携带渠道/成员身份
+	if !got.have || got.provider != "cl" || got.keyID != "acc-1" || got.status != "allowed" {
+		t.Fatalf("oauth 渠道 2xx 应触发捕获: %+v", got)
+	}
+}
+
+func TestQuotaPassiveCapture_头缺失与非声明渠道零调用(t *testing.T) {
+	// 头缺失:捕获零调用(零档案覆写);未声明 quota 的 oauth 渠道:同样零调用
+	calls := 0
+	newUp := func(withHeaders bool) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if withHeaders {
+				w.Header().Set("anthropic-ratelimit-unified-5h-utilization", "0.1")
+			}
+			_, _ = w.Write([]byte(`{"id":"1","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+		}))
+	}
+	build := func(up *httptest.Server, declared bool) *Proxy {
+		reg := adapter.NewRegistry()
+		reg.Register("cl", adapter.NewOpenAI(up.URL, ""))
+		prov := config.Provider{
+			Name: "cl", Adapter: "anthropic", BaseURL: up.URL, Auth: adapter.AuthOAuth,
+			Keys: []config.KeyRef{{Account: "acc-1", Weight: 1}},
+		}
+		if declared {
+			prov.Quota = &config.ProviderQuota{Kind: config.QuotaKindClaudeOAuth}
+		}
+		return New(Config{
+			Registry:  reg,
+			Providers: []config.Provider{prov},
+			Routes: map[string][]config.Candidate{
+				"emb": {{Provider: "cl", Model: "m", Priority: 0}},
+			},
+			Timeouts:     defTimeouts(),
+			Pools:        map[string]*keypool.Pool{"cl": keypool.NewPool([]keypool.KeyInput{{ID: "acc-1", Weight: 1}})},
+			QuotaHeaders: func(string, string, string, string, http.Header) { calls++ },
+			Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+	}
+	// 声明渠道但头缺失 → 零调用
+	upNoHdr := newUp(false)
+	t.Cleanup(upNoHdr.Close)
+	ts := httptest.NewServer(build(upNoHdr, true).Handler())
+	t.Cleanup(ts.Close)
+	post := func() {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost,
+			ts.URL+"/v1/chat/completions", strings.NewReader(`{"model":"emb","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	post()
+	if calls != 0 {
+		t.Fatalf("头缺失不得触发捕获: %d", calls)
+	}
+	// 未声明 quota 渠道带头 → 同样零调用(声明制)
+	upHdr := newUp(true)
+	t.Cleanup(upHdr.Close)
+	ts2 := httptest.NewServer(build(upHdr, false).Handler())
+	t.Cleanup(ts2.Close)
+	post()
+	if calls != 0 {
+		t.Fatalf("未声明 quota 渠道不得触发捕获: %d", calls)
 	}
 }

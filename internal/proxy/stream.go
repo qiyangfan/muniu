@@ -54,6 +54,7 @@ func (p *Proxy) attemptStream(w http.ResponseWriter, r *http.Request, upstream *
 		return p.classifyTransportErr(w, r, err, &firstTokFired, m)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	p.captureQuotaHeaders(m, resp)
 
 	if resp.StatusCode != http.StatusOK {
 		return p.streamRejected(w, r, ad, m, resp)

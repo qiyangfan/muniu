@@ -137,8 +137,23 @@ type Provider struct {
 	NativeResponses bool `yaml:"native_responses"`
 	// Balance 余额观测声明;nil = 不观测,数据面零行为变化。
 	Balance *ProviderBalance `yaml:"balance"`
+	// Quota 额度观测源声明;nil = 不观测(零请求/零落库/零捕获),数据面零行为变化。
+	Quota *ProviderQuota `yaml:"quota"`
+	// KeyStrategy 号池调度策略声明;空 = weighted(现状 smooth WRR,逐字节不变)。
+	KeyStrategy string `yaml:"key_strategy"`
 	// Health 渠道健康探针声明;nil = 渠道级全部跟随全局(free_probe 跟随 free_probe_enabled)。
 	Health *ProviderHealth `yaml:"health"`
+}
+
+// ProviderQuota 渠道额度观测源声明:claude-oauth 被动头捕获(仅 oauth 渠道)、
+// glm-plan/minimax-plan/mimo-plan/opencode-go 逐 key 主动查询、volc-ark 账户级签名查询。
+type ProviderQuota struct {
+	// Kind 源种类;值域与配对约束以 QuotaKindDecl 渲染为准(QuotaStrategyViolations 单源判定)。
+	Kind string `yaml:"kind"`
+	// AccessKeyEnv/SecretKeyEnv 云账务源(volc-ark)的凭证环境变量引用名
+	// (与 balance 源同语义:存变量名不存明文);运行期 os.Getenv 解析,只存活于内存。
+	AccessKeyEnv string `yaml:"access_key_env"`
+	SecretKeyEnv string `yaml:"secret_key_env"`
 }
 
 // ProviderHealth 渠道级健康探针声明。
@@ -1040,6 +1055,10 @@ func (c *Config) validateProviders(add problemAdder) {
 	}
 	// auth/账号声明共享校验(与 proxy.ReplaceTopology 同源,值域契约不得只在 YAML 源生效)
 	for _, v := range AuthDeclarationViolations(c.Providers, c.OAuth) {
+		add("%s", v)
+	}
+	// quota/key_strategy 声明共享校验(同源两判,值域契约不得只在 YAML 源生效)
+	for _, v := range QuotaStrategyViolations(c.Providers) {
 		add("%s", v)
 	}
 	seen := map[string]bool{}

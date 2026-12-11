@@ -130,7 +130,7 @@ func (p *Proxy) runEmbeddingCandidates(tw *trackWriter, r *http.Request, topo *t
 			continue
 		}
 		st.attempts++
-		m := &meterState{start: time.Now(), status: "ok", deadline: st.deadline}
+		m := &meterState{start: time.Now(), status: "ok", deadline: st.deadline, upstreamKeyID: key.ID}
 		defer func() {
 			p.record(r, req.Model, cand.Model, cand, string(req.Input), m)
 		}()

@@ -67,8 +67,10 @@ type meterState struct {
 	budgetOutEstAtUsage int64             // 上次 usage 到达时的估算累计检查点
 	outputAtUsage       int               // 配套输出文本位置，落账只估算其后的缺失部分
 	priceSnapshot       *metering.Pricing
-	priceSnapshotTaken  bool  // chat 入口即便无价目也固定结果；其他端点沿原完成时刻计价路径
-	budgetOutEst        int64 // 输出逐帧估算累计，含 delta 文本与工具参数
+	priceSnapshotTaken  bool              // chat 入口即便无价目也固定结果；其他端点沿原完成时刻计价路径
+	budgetOutEst        int64             // 输出逐帧估算累计，含 delta 文本与工具参数
+	upstreamKeyID       string            // 本次 attempt 使用的上游池成员 ID(ADR-0029 归因落账)
+	quotaCapture        func(http.Header) // claude-oauth 2xx 响应头捕获(装配观察者;nil=零开销)
 }
 
 // markFirstToken 记录首 token 延迟，仅首个内容帧时生效。
@@ -155,6 +157,7 @@ func (p *Proxy) record(r *http.Request, modelAlias, upstream string, cand failov
 		Provider:      cand.Provider,
 		ModelAlias:    modelAlias,
 		UpstreamModel: upstream,
+		UpstreamKeyID: m.upstreamKeyID,
 		Stream:        m.stream,
 		Status:        m.status,
 		ErrorClass:    errorClassOf(m),
@@ -546,4 +549,26 @@ func keyOutcomeOf(class failover.ErrorClass) (keypool.Outcome, bool) {
 	default:
 		return keypool.OutcomeFailure, true
 	}
+}
+
+// unifiedStatusHeader claude oauth 订阅窗口响应头族(anthropic-ratelimit-unified-*,
+// ADR-0029 被动捕获):解析在装配层(quota.ParseUnifiedHeaders),proxy 只做存在性
+// 门控——头缺失零调用,观察者与解析零开销。
+const unifiedStatusHeader = "anthropic-ratelimit-unified-status"
+
+// hasUnifiedQuotaHeaders 任一已知 unified 头在即视为可捕获(门控,零分配)。
+func hasUnifiedQuotaHeaders(h http.Header) bool {
+	return h.Get(unifiedStatusHeader) != "" ||
+		h.Get("anthropic-ratelimit-unified-5h-utilization") != "" ||
+		h.Get("anthropic-ratelimit-unified-7d-utilization") != ""
+}
+
+// captureQuotaHeaders 2xx 响应的被动额度捕获门控(头缺失零调用);不读/改响应 body
+// 与转发头,避免捕获逻辑改变客户端可观察字节。
+func (p *Proxy) captureQuotaHeaders(m *meterState, resp *http.Response) {
+	if m.quotaCapture == nil || resp.StatusCode < http.StatusOK || resp.StatusCode >= 300 ||
+		!hasUnifiedQuotaHeaders(resp.Header) {
+		return
+	}
+	m.quotaCapture(resp.Header)
 }

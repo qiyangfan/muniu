@@ -142,7 +142,7 @@ func (p *Proxy) runMultimodalCandidates(tw *trackWriter, r *http.Request, topo *
 			continue
 		}
 		st.attempts++
-		m := &meterState{start: time.Now(), status: "ok", deadline: st.deadline}
+		m := &meterState{start: time.Now(), status: "ok", deadline: st.deadline, upstreamKeyID: key.ID}
 		ad := topo.adapters[cand.Provider]
 		prep := ad.(adapter.MultimodalEmbeddingPreparer)
 		handled, class := runAttemptWithRelease(releaseTrial, func() (bool, failover.ErrorClass) {

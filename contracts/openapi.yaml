@@ -258,6 +258,41 @@ components:
         fail_open: { type: boolean }
         binary_bytes: { type: integer }
         replaced: { type: boolean, description: "true=版本替换(新请求热生效,在途请求旧版本完成)" }
+    QuotasResponse:
+      type: object
+      required: [providers]
+      properties:
+        providers:
+          type: array
+          items: { $ref: "#/components/schemas/QuotaProvider" }
+    QuotaProvider:
+      type: object
+      required: [name, kind, members]
+      properties:
+        name: { type: string, description: "渠道名" }
+        kind: { type: string, description: "额度源声明(claude-oauth|glm-plan|minimax-plan|mimo-plan|opencode-go|volc-ark)" }
+        members:
+          type: array
+          items: { $ref: "#/components/schemas/QuotaMember" }
+    QuotaMember:
+      type: object
+      required: [member_id, windows]
+      properties:
+        member_id: { type: string, description: "池成员 ID(env 名或 oauth 账号 id);账户级观测为 __account__ 哨兵" }
+        windows:
+          type: array
+          items: { $ref: "#/components/schemas/QuotaWindow" }
+    QuotaWindow:
+      type: object
+      required: [kind, remaining_percent, observed_at, source, stale]
+      properties:
+        kind: { type: string, description: "窗口种类(5h/7d/daily/weekly/monthly/plan 等,源侧归一)" }
+        remaining_percent: { type: number, description: "剩余百分比 0-100(各源已用口径已换算)" }
+        reset_at: { type: string, description: "重置时刻 RFC3339 UTC;源未提供重置字段时缺省" }
+        observed_at: { type: string, description: "观测时刻 RFC3339 UTC" }
+        source: { type: string, description: "passive(被动头捕获)|active(主动查询)" }
+        stale: { type: boolean, description: "陈旧态(观测超新鲜期或重置已过,调度视同无档案)" }
+
     BalancesResponse:
       type: object
       properties:
@@ -800,6 +835,16 @@ paths:
       responses:
         "200": { description: 已切换 }
         "404": { description: 插件不存在 }
+
+  /admin/v1/quotas:
+    get:
+      summary: 套餐额度观测总览(渠道→成员→窗口:剩余百分比/重置/观测时刻/来源/陈旧态;零声明渠道不入列)
+      responses:
+        "200":
+          description: 渠道额度总览
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/QuotasResponse" }
 
   /admin/v1/balances:
     get:

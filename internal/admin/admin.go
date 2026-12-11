@@ -136,6 +136,7 @@ var adminRouteTable = []adminRouteEntry{
 	{"PUT /admin/v1/plugins/{name}", routeGlobalOnly, pluginPut},
 	{"PATCH /admin/v1/plugins/{name}", routeGlobalOnly, pluginPatch},
 	{"GET /admin/v1/balances", routeGlobalOnly, balancesOverview},
+	{"GET /admin/v1/quotas", routeGlobalOnly, quotaOverview},
 	{"POST /admin/v1/balances/{provider}/manual", routeGlobalOnly, balanceManual},
 	{"POST /admin/v1/balances/{provider}/refresh", routeGlobalOnly, balanceRefresh},
 	{"GET /admin/v1/oauth/accounts", routeGlobalOnly, oauthAccountsList},

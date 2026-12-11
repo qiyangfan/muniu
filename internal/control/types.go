@@ -89,15 +89,26 @@ type Topology struct {
 }
 
 // Provider 供应商定义；keys 只含 env/account 引用，不含明文。
+// Quota/KeyStrategy 为本仓消费投影(可选字段):锦官下发缺席(nil/空串)时数据面回落缺省
+// none/weighted,不要求控制面同步升级(X-01 wire 零破坏,ADR-0029 声明制)。
 type Provider struct {
-	Name                          string   `json:"name"`
-	Adapter                       string   `json:"adapter"`
-	BaseURL                       string   `json:"base_url"`
-	Auth                          string   `json:"auth,omitempty"`
-	NativeMultimodalEmbeddingsURL string   `json:"native_multimodal_embeddings_url,omitempty"`
-	Keys                          []KeyRef `json:"keys"`
-	Weight                        int      `json:"weight"`
-	Priority                      int      `json:"priority"`
+	Name                          string         `json:"name"`
+	Adapter                       string         `json:"adapter"`
+	BaseURL                       string         `json:"base_url"`
+	Auth                          string         `json:"auth,omitempty"`
+	NativeMultimodalEmbeddingsURL string         `json:"native_multimodal_embeddings_url,omitempty"`
+	Keys                          []KeyRef       `json:"keys"`
+	Weight                        int            `json:"weight"`
+	Priority                      int            `json:"priority"`
+	Quota                         *ProviderQuota `json:"quota,omitempty"`
+	KeyStrategy                   string         `json:"key_strategy,omitempty"`
+}
+
+// ProviderQuota 渠道额度观测源投影(与 config.ProviderQuota 同构;值域与配对由数据面共享校验同判)。
+type ProviderQuota struct {
+	Kind         string `json:"kind"`
+	AccessKeyEnv string `json:"access_key_env,omitempty"`
+	SecretKeyEnv string `json:"secret_key_env,omitempty"`
 }
 
 // KeyRef key 引用：env 名或 oauth 账号 id。

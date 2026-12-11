@@ -174,19 +174,27 @@ func assemble(ctx context.Context, cfg *config.Config, cfgPath string, logger *s
 
 	// 上游健康观测与熔断:免费控制面探针(缺省开,渠道可退订,适配器能力闸)+ 付费推理探针
 	// (probe_model 声明制)+ 被动统计;降级渠道由 proxy 候选域收缩自动降级路由。
+	quotaHeaders, quotaProxyReady, err := newQuotaRuntime(ctx, cfg, db, logger)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	chatProxy, healthMgr, oauthFlow, oauthCancel := newProxyRuntime(ctx, proxyAssembly{
 		cfg: cfg, cfgPath: cfgPath, logger: logger, db: db, alerts: alerts, pipeline: pipeline,
 		registry: deps.registry, pools: pools, buildPool: buildPool,
 		pricingDir: pricingDir, imageDir: imageDir, settlement: settlement,
 		cacheInst: cacheInst, tenantSw: tenantSw, pluginReg: pluginReg, tpmRecorder: tpmRecorder,
+		quotaHeaders: quotaHeaders, onProxyReady: quotaProxyReady,
 	})
-
 	// 余额观测评估循环:渠道级余额源声明驱动,声明变更属非热更域(需重启生效)。
 	balanceSvc, err := newBalanceService(ctx, cfg, db, alerts, logger,
 		func() *proxy.Proxy { return chatProxy }, settlement)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+
+	// 额度观测评估循环与策略投影刷新(ADR-0029):声明制,零声明零行为;
+	// 余额代理投影经构建期初载 + 本循环周期刷新。
+	newStrategyProjectionLoop(ctx, db, settlement, logger, func() *proxy.Proxy { return chatProxy })
 
 	quotas, quotaSource := managedQuotas(cfg)
 	verifier, entries := newVerifierAndRoutes(ctx, cfg, db, logger, chatProxy, tpm, sharedBackend, quotaSource)
@@ -587,7 +595,11 @@ func newRuntimeDeps(ctx context.Context, cfg *config.Config, logger *slog.Logger
 		return runtimeDeps{}, err
 	}
 	registry := adapter.NewRegistry()
-	buildPool := newPoolBuilder(ctx, db, registry, logger)
+	settlement := strings.ToUpper(cfg.Metering.Settlement)
+	if settlement == "" {
+		settlement = "CNY"
+	}
+	buildPool := newPoolBuilder(ctx, db, registry, logger, settlement)
 	pools, err := buildAllPools(cfg.Providers, buildPool)
 	if err != nil {
 		return runtimeDeps{}, err
@@ -601,22 +613,24 @@ func newRuntimeDeps(ctx context.Context, cfg *config.Config, logger *slog.Logger
 
 // proxyAssembly proxy 及其后台循环的装配输入。
 type proxyAssembly struct {
-	cfg         *config.Config
-	cfgPath     string
-	logger      *slog.Logger
-	db          *sql.DB
-	alerts      *alerting.Notifier
-	pipeline    *metering.Pipeline
-	registry    *adapter.Registry
-	pools       map[string]*keypool.Pool
-	buildPool   func(config.Provider) (*keypool.Pool, adapter.Adapter, error)
-	pricingDir  *metering.PricingDirectory
-	imageDir    *metering.ImagePriceDirectory
-	settlement  string
-	cacheInst   *semantic.Cache
-	tenantSw    func(context.Context, string) bool
-	pluginReg   *plugin.Registry
-	tpmRecorder ratelimit.TPMRecorder
+	cfg          *config.Config
+	cfgPath      string
+	logger       *slog.Logger
+	db           *sql.DB
+	alerts       *alerting.Notifier
+	pipeline     *metering.Pipeline
+	registry     *adapter.Registry
+	pools        map[string]*keypool.Pool
+	buildPool    func(config.Provider) (*keypool.Pool, adapter.Adapter, error)
+	pricingDir   *metering.PricingDirectory
+	imageDir     *metering.ImagePriceDirectory
+	settlement   string
+	cacheInst    *semantic.Cache
+	tenantSw     func(context.Context, string) bool
+	pluginReg    *plugin.Registry
+	tpmRecorder  ratelimit.TPMRecorder
+	quotaHeaders func(provider, sourceKind, revision, keyID string, header http.Header) // 额度被动捕获观察者(ADR-0029)
+	onProxyReady func(*proxy.Proxy)                                                     // 装配指针发布(健康探针/观测回调 start 前)
 }
 
 // newProxyRuntime 装配 proxy 并按序启动健康/oauth/拓扑/SIGHUP 循环。
@@ -627,6 +641,7 @@ func newProxyRuntime(ctx context.Context, a proxyAssembly) (*proxy.Proxy, *healt
 	var px *proxy.Proxy
 	healthMgr := newHealthManager(ctx, a.cfg, a.alerts, a.logger, func() *proxy.Proxy { return px })
 	px = proxy.New(proxy.Config{
+		QuotaHeaders: a.quotaHeaders,
 		Registry:     a.registry,
 		Providers:    a.cfg.Providers,
 		Routes:       a.cfg.ModelRoutes,
@@ -655,6 +670,9 @@ func newProxyRuntime(ctx context.Context, a proxyAssembly) (*proxy.Proxy, *healt
 		Health:                   healthMgr,
 		Logger:                   a.logger,
 	})
+	if a.onProxyReady != nil {
+		a.onProxyReady(px)
+	}
 	outboundDial = a.cfg.Server.Timeouts.DialDuration() // 探针/余额出站代理与数据面建连超时同口径
 	startHealth(healthMgr)
 	// oauth 刷新器同序启动(oauth 段未声明时零开销零 goroutine);flow 交管理面授权端点,
@@ -739,6 +757,7 @@ func newRateLimit(cfg *config.Config, logger *slog.Logger) (
 // newPoolBuilder 构造池装配闭包：启动装配与拓扑热替换共用同一份解析/注册逻辑。
 func newPoolBuilder(
 	ctx context.Context, db *sql.DB, registry *adapter.Registry, logger *slog.Logger,
+	settlement string,
 ) func(config.Provider) (*keypool.Pool, adapter.Adapter, error) {
 	return func(prov config.Provider) (*keypool.Pool, adapter.Adapter, error) {
 		inputs, first, err := resolveKeyInputs(ctx, db, prov)
@@ -752,21 +771,112 @@ func newPoolBuilder(
 			return nil, nil, fmt.Errorf("provider %s: %w", prov.Name, err)
 		}
 		registry.Register(prov.Name, ad) // 启动装配登记，转发路径改读拓扑快照
-		pool := keypool.NewPool(inputs)
-		// 冷却持久化(credit 桶全程/rate 长冷却):加载恢复 → 注 sink(≥5min 迁移落库)→ 孤儿对账;
-		// 加载失败降级为空恢复(最坏多探活一次),对账失败留痕不影响转发。
-		if rows, lerr := store.LoadKeyCooldowns(ctx, db, prov.Name); lerr != nil {
-			logger.Warn("冷却行加载失败,重启恢复降级", "provider", prov.Name, "error_detail", lerr.Error())
-		} else {
-			pool.LoadCooldowns(cooldownRecords(rows), time.Now())
-		}
-		if _, perr := store.PruneExpiredKeyCooldowns(ctx, db, prov.Name, time.Now()); perr != nil {
-			logger.Warn("冷却过期行清理失败", "provider", prov.Name, "error_detail", perr.Error())
-		}
-		if perr := store.PruneKeyCooldowns(ctx, db, prov.Name, keyIDSet(pool.KeyIDs())); perr != nil {
-			logger.Warn("冷却孤儿对账失败", "provider", prov.Name, "error_detail", perr.Error())
-		}
+		pool := restorePoolState(ctx, db, logger, prov, inputs, settlement)
 		return pool.WithSink(prov.Name, cooldownSink{ctx: ctx, db: db, logger: logger}), ad, nil
+	}
+}
+
+// restorePoolState 构建并恢复池侧运行态:策略/额度档案/投影/冷却各由单职责 helper 装入。
+func restorePoolState(ctx context.Context, db *sql.DB, logger *slog.Logger,
+	prov config.Provider, inputs []keypool.KeyInput, settlement string) *keypool.Pool {
+	pool := keypool.NewPool(inputs).WithStrategy(prov.KeyStrategy)
+	if prov.Quota != nil {
+		pool.WithQuotaKind(prov.Quota.Kind)
+	}
+	restoreQuotaArchive(ctx, db, logger, prov, pool)
+	restoreMemberProjections(ctx, db, logger, prov, settlement, pool)
+	restoreCooldownState(ctx, db, logger, prov.Name, pool)
+	return pool
+}
+
+// restoreQuotaArchive 启动恢复窗口档案并按当前成员集清理孤儿行;加载失败降级无档案。
+func restoreQuotaArchive(ctx context.Context, db *sql.DB, logger *slog.Logger,
+	prov config.Provider, pool *keypool.Pool) {
+	rows, err := store.LoadMemberQuotas(ctx, db, prov.Name, providerQuotaKind(prov))
+	if err != nil {
+		logger.Warn("窗口档案加载失败,重启恢复降级", "provider", prov.Name, "error_detail", err.Error())
+		return
+	}
+	pool.LoadWindows(quotaWindowRecords(rows))
+	if err := store.PruneMemberQuotas(ctx, db, prov.Name, providerQuotaKind(prov), quotaKeepSet(pool, prov)); err != nil {
+		logger.Warn("窗口档案孤儿对账失败", "provider", prov.Name, "error_detail", err.Error())
+	}
+}
+
+// restoreMemberProjections 构建期初载 least_used 与 remaining 的 store 投影。
+func restoreMemberProjections(ctx context.Context, db *sql.DB, logger *slog.Logger,
+	provider config.Provider, settlement string, pool *keypool.Pool) {
+	if provider.KeyStrategy == config.KeyStrategyLeastUsed {
+		spend, err := store.MemberSpend(ctx, db, provider.Name)
+		if err != nil {
+			logger.Warn("归因投影初载失败", "provider", provider.Name, "error_detail", err.Error())
+		} else {
+			pool.ReplaceMemberSpends(spend)
+		}
+	}
+	if provider.KeyStrategy == config.KeyStrategyRemaining {
+		restoreMemberBalances(ctx, db, settlement, logger, provider.Name, pool)
+	}
+}
+
+// restoreMemberBalances 恢复 remaining 的有效余额投影,按快照后归因消耗衰减。
+func restoreMemberBalances(ctx context.Context, db *sql.DB, settlement string,
+	logger *slog.Logger, provider string, pool *keypool.Pool) {
+	snapshots, err := store.ListBalanceSnapshots(ctx, db, provider)
+	if err != nil {
+		logger.Warn("余额投影初载失败", "provider", provider, "error_detail", err.Error())
+		return
+	}
+	balances := map[string]keypool.MemberBalanceProjection{}
+	for _, snapshot := range snapshots {
+		if snapshot.KeyID == store.AccountKeyID || snapshot.BalanceCredits == nil {
+			continue
+		}
+		credits, err := effectiveQuotaBalance(ctx, db, settlement, provider, snapshot)
+		if err != nil {
+			logger.Warn("逐 key 余额衰减初载失败", "provider", provider,
+				"member_id", snapshot.KeyID, "error_detail", err.Error())
+			return // 保留旧投影,不提交半份新快照
+		}
+		balances[snapshot.KeyID] = keypool.MemberBalanceProjection{Credits: credits, Currency: snapshot.Currency}
+	}
+	pool.ReplaceMemberBalances(balances)
+}
+
+// effectiveQuotaBalance 快照余额按该成员快照后已结算归因消耗衰减;币种不一致时保留原快照值,
+// 与余额服务的结算币种守卫同一纪律。
+func effectiveQuotaBalance(ctx context.Context, db *sql.DB, settlement, provider string,
+	snapshot store.BalanceSnapshot) (int64, error) {
+	credits := *snapshot.BalanceCredits
+	if snapshot.Currency != settlement || snapshot.AsOfAt.IsZero() {
+		return credits, nil
+	}
+	spend, err := store.MemberSpendSince(ctx, db, provider, snapshot.KeyID,
+		snapshot.AsOfAt.UTC().Format(time.RFC3339))
+	if err != nil {
+		return 0, err
+	}
+	credits -= spend
+	if credits < 0 {
+		credits = 0
+	}
+	return credits, nil
+}
+
+// restoreCooldownState 启动恢复冷却桶,清理过期与拓扑孤儿;store 故障只降级恢复,不影响转发。
+func restoreCooldownState(ctx context.Context, db *sql.DB, logger *slog.Logger,
+	provider string, pool *keypool.Pool) {
+	rows, err := store.LoadKeyCooldowns(ctx, db, provider)
+	if err != nil {
+		logger.Warn("冷却行加载失败,重启恢复降级", "provider", provider, "error_detail", err.Error())
+	} else {
+		pool.LoadCooldowns(cooldownRecords(rows), time.Now())
+	}
+	if _, err := store.PruneExpiredKeyCooldowns(ctx, db, provider, time.Now()); err != nil {
+		logger.Warn("冷却过期行清理失败", "provider", provider, "error_detail", err.Error())
+	}
+	if err := store.PruneKeyCooldowns(ctx, db, provider, keyIDSet(pool.KeyIDs())); err != nil {
+		logger.Warn("冷却孤儿对账失败", "provider", provider, "error_detail", err.Error())
 	}
 }
 

@@ -407,3 +407,66 @@ func TestEmbeddings_不支持与未知别名(t *testing.T) {
 		t.Fatalf("未知别名应 400: %d %s", code, body)
 	}
 }
+
+// queryRowsWithKey 查询落账行的成员归因列(IFNULL 归一 NULL)。
+func queryRowsWithKey(t *testing.T, db *sql.DB) []struct {
+	Provider      string
+	UpstreamKeyID string
+} {
+	t.Helper()
+	rs, err := db.QueryContext(context.Background(),
+		`SELECT provider, IFNULL(upstream_key_id,'') FROM usage_logs ORDER BY created_at`)
+	if err != nil {
+		t.Fatalf("查归因列: %v", err)
+	}
+	defer func() { _ = rs.Close() }()
+	var out []struct {
+		Provider      string
+		UpstreamKeyID string
+	}
+	for rs.Next() {
+		var r struct {
+			Provider      string
+			UpstreamKeyID string
+		}
+		if err := rs.Scan(&r.Provider, &r.UpstreamKeyID); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func TestMetering_落账行携带上游成员归因(t *testing.T) {
+	// ADR-0029 归因列:成功 attempt 的落账行携带实际使用的池成员 ID;
+	// chat 失败 attempt 不落账语义不变(429 换道后仅成功行存在且归因到换道后成员)
+	upA := testkit.StartJSONUpstream(t, http.StatusTooManyRequests, `{"error":{"message":"rate"}}`)
+	h := newFoHarness(t, upA, http.StatusOK, testkit.JSONOKBody, nil)
+	code, _ := foPost(t, h.ts, `{"model":"alias-a","messages":[{"role":"user","content":"hi"}]}`)
+	if code != http.StatusOK {
+		t.Fatalf("换道后应成功: %d", code)
+	}
+	h.flush()
+	rows := queryRowsWithKey(t, h.db)
+	if len(rows) != 2 {
+		t.Fatalf("失败与成功 attempt 各落一行(既有语义): %d 行", len(rows))
+	}
+	if rows[0].Provider != "prov-a" || rows[0].UpstreamKeyID != "KA" {
+		t.Fatalf("失败行应归因到实际成员 KA: %+v", rows[0])
+	}
+	if rows[1].Provider != "prov-b" || rows[1].UpstreamKeyID != "KB" {
+		t.Fatalf("成功行应归因到实际成员 KB: %+v", rows[1])
+	}
+	// 单池单键路径:prov-a 直接成功时归因 KA
+	upA2 := testkit.StartJSONUpstream(t, http.StatusOK, testkit.JSONOKBody)
+	h2 := newFoHarness(t, upA2, http.StatusServiceUnavailable, `{}`, nil)
+	code, _ = foPost(t, h2.ts, `{"model":"alias-a","messages":[{"role":"user","content":"hi"}]}`)
+	if code != http.StatusOK {
+		t.Fatalf("首候选应成功: %d", code)
+	}
+	h2.flush()
+	rows = queryRowsWithKey(t, h2.db)
+	if len(rows) != 1 || rows[0].UpstreamKeyID != "KA" {
+		t.Fatalf("首候选成功行应归因 KA: %+v", rows)
+	}
+}

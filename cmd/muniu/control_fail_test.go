@@ -17,9 +17,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/solvela/muniu/internal/adapter"
 	"github.com/solvela/muniu/internal/auth"
 	"github.com/solvela/muniu/internal/config"
 	"github.com/solvela/muniu/internal/control"
+	"github.com/solvela/muniu/internal/keypool"
+	"github.com/solvela/muniu/internal/proxy"
 	"github.com/solvela/muniu/internal/testkit"
 )
 
@@ -181,5 +184,49 @@ func TestManaged_缺席时用lastKnown起服(t *testing.T) {
 	}
 	if code := postChat(t, ts2.URL, apiKey); code != 200 {
 		t.Fatalf("last-known 起服后数据面应正常: %d", code)
+	}
+}
+
+func TestPrepareTopology_quota投影与缺省回落(t *testing.T) {
+	// 快照 Provider 的 quota/key_strategy 属本仓消费投影:缺席(nil/空串)回落缺省
+	// none/weighted;非法值经 PrepareTopology 共享校验同判拒绝(auth 同源先例)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	reg := adapter.NewRegistry()
+	reg.Register("openai", adapter.NewOpenAI("https://u", "k"))
+	wiring := controlWiring{
+		px: proxy.New(proxy.Config{Registry: reg, Logger: logger,
+			Timeouts: proxy.Timeouts{Dial: time.Second, FirstToken: time.Second, ChunkIdle: time.Second}}),
+	}
+	var got config.Provider
+	wiring.buildPool = func(p config.Provider) (*keypool.Pool, adapter.Adapter, error) {
+		got = p
+		return keypool.NewPool(nil), adapter.NewOpenAI(p.BaseURL, "k"), nil
+	}
+	applier := &snapshotApplier{wiring: wiring}
+	topo := &control.Topology{
+		Providers: []control.Provider{{Name: "a", Adapter: "openai", BaseURL: "https://u",
+			Weight: 1, Keys: []control.KeyRef{{Env: "K", Weight: 1}}}},
+		ModelRoutes: map[string][]control.Route{"al": {{Provider: "a", Model: "m", Priority: 0}}},
+	}
+	prep, err := applier.prepareTopology(topo)
+	if err != nil || prep == nil {
+		t.Fatalf("合法快照拓扑应构建成功: %v", err)
+	}
+	if got.Quota != nil || got.KeyStrategy != "" {
+		t.Fatalf("缺席字段应回落缺省(不观测/weighted): %+v", got)
+	}
+	// 可选投影字段由快照传入 config.Provider,进入池构造参数。
+	topo.Providers[0].Quota = &control.ProviderQuota{Kind: config.QuotaKindGLMPlan}
+	topo.Providers[0].KeyStrategy = config.KeyStrategyRemaining
+	if _, err = applier.prepareTopology(topo); err != nil {
+		t.Fatalf("合法 quota/strategy 投影应接受: %v", err)
+	}
+	if got.Quota == nil || got.Quota.Kind != config.QuotaKindGLMPlan || got.KeyStrategy != config.KeyStrategyRemaining {
+		t.Fatalf("快照字段未投影到池构造 Provider: %+v", got)
+	}
+	// 非法 kind:快照替换被拒(旧快照保留语义由 PrepareTopology 失败即不提交保证)
+	topo.Providers[0].Quota = &control.ProviderQuota{Kind: "codex"}
+	if _, err = applier.prepareTopology(topo); err == nil || !strings.Contains(err.Error(), "quota 声明非法") {
+		t.Fatalf("非法 quota kind 快照应被拒: %v", err)
 	}
 }

@@ -82,12 +82,16 @@ type Config struct {
 	InheritProxy bool
 	// OAuth 实例的 oauth 端点声明(来自 yaml oauth 段,不随控制面拓扑下发):ReplaceTopology
 	// 的 auth 共享校验以此判定「auth=oauth 渠道需 oauth 段完整」。
-	OAuth    config.OAuthCfg
-	Plugins  *plugin.Registry   // WASM 插件注册表；nil 表示插件禁用，主路径零开销
-	Alerts   *alerting.Notifier // 告警通知器；nil 表示关闭，Emit 零开销
-	Health   *health.Manager    // 渠道健康熔断管理器；nil = 关闭,候选域零收缩
-	RandIntn func(int) int      // 候选起点随机源；nil 用全局随机，测试可注入
-	Logger   *slog.Logger
+	OAuth config.OAuthCfg
+	// QuotaHeaders 额度被动捕获观察者(ADR-0029,装配注入;nil = 关闭,主路径零开销):
+	// claude-oauth 声明渠道的 2xx 出站响应头经此入池——捕获点是协议路径,解析与入池
+	// 在装配边界(解析用 quota 包,proxy 不 import quota)。
+	QuotaHeaders func(provider, sourceKind, revision, keyID string, h http.Header)
+	Plugins      *plugin.Registry   // WASM 插件注册表；nil 表示插件禁用，主路径零开销
+	Alerts       *alerting.Notifier // 告警通知器；nil 表示关闭，Emit 零开销
+	Health       *health.Manager    // 渠道健康熔断管理器；nil = 关闭,候选域零收缩
+	RandIntn     func(int) int      // 候选起点随机源；nil 用全局随机，测试可注入
+	Logger       *slog.Logger
 	// 租户在途并发准入(ADR-0028):0=不限;覆盖表按租户 ID 生效。
 	TenantDefaultMaxInflight int
 	TenantMaxInflight        map[string]int
@@ -111,7 +115,8 @@ type Proxy struct {
 	health        *health.Manager
 	randIntn      func(int) int
 	logger        *slog.Logger
-	oauthCfg      config.OAuthCfg // 实例 oauth 段(拓扑守门的 oauth 完整性判定基准)
+	oauthCfg      config.OAuthCfg                                                   // 实例 oauth 段(拓扑守门的 oauth 完整性判定基准)
+	quotaHeaders  func(provider, sourceKind, revision, keyID string, h http.Header) // 额度被动捕获观察者(装配注入)
 	client        *http.Client
 	affinity      *affinityTable      // 有状态粘性路由亲和表，进程内 TTL+LRU
 	cacheAffinity *cacheAffinityTable // 会话缓存亲和表(ADR-0020),独立生命周期
@@ -166,6 +171,7 @@ func New(cfg Config) *Proxy {
 		health:                 cfg.Health,
 		strictGov:              cfg.StrictGovernance,
 		oauthCfg:               cfg.OAuth,
+		quotaHeaders:           cfg.QuotaHeaders,
 		randIntn:               randIntn,
 		logger:                 logger,
 		client:                 &http.Client{Transport: transport},
@@ -180,7 +186,9 @@ func New(cfg Config) *Proxy {
 		clients:     initialClients(cfg, logger),
 		caps:        buildCaps(cfg.Capabilities),
 		nativeResps: buildNativeResps(cfg.Providers),
-		authModes:   buildAuthModes(cfg.Providers), // 与 ReplaceTopology 同源:引导快照不落表则启动路径收窄失灵
+		authModes:   buildAuthModes(cfg.Providers),  // 与 ReplaceTopology 同源:引导快照不落表则启动路径收窄失灵
+		quotaKinds:  buildQuotaKinds(cfg.Providers), // 同源:被动捕获判定读快照,引导路径不落表即失灵
+		quotaRevs:   buildQuotaRevisions(cfg.Providers),
 		loadedAt:    time.Now(),
 	})
 	return p
@@ -498,7 +506,9 @@ func (p *Proxy) runChatCandidates(iter failover.Iterator, lc *chatLoopCtrl, st *
 			start: time.Now(), status: "ok", deadline: lc.deadline,
 			priceSnapshot: lc.prices, priceSnapshotTaken: true,
 			budget: lc.budget, budgetPrices: lc.prices,
+			upstreamKeyID: key.ID,
 		}
+		p.attachQuotaCapture(m, lc.topo, cand, key)
 		var releaseTrial func()
 		if trialAcquired {
 			releaseTrial = func() { p.health.TrialRelease(cand.Provider) }
@@ -524,6 +534,18 @@ func (p *Proxy) runChatCandidates(iter failover.Iterator, lc *chatLoopCtrl, st *
 			return
 		}
 	}
+}
+
+// attachQuotaCapture 为声明 claude-oauth 的 attempt 绑定被动响应头观察者;
+// 未声明或观察者未装配时零闭包、零热路径开销。
+func (p *Proxy) attachQuotaCapture(m *meterState, topo *topologySnapshot,
+	cand failover.Candidate, key *keypool.Key) {
+	if p.quotaHeaders == nil || topo.quotaKinds[cand.Provider] != config.QuotaKindClaudeOAuth {
+		return
+	}
+	provider, sourceKind, revision, keyID := cand.Provider, topo.quotaKinds[cand.Provider],
+		topo.quotaRevs[cand.Provider], key.ID
+	m.quotaCapture = func(h http.Header) { p.quotaHeaders(provider, sourceKind, revision, keyID, h) }
 }
 
 // rejectBeforeOutbound 出站前拒绝：翻译路径不可用的粘性/失格请求在此终结。

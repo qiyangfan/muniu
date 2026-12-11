@@ -147,3 +147,26 @@ standalone 形态的全量运营态(key 哈希/用量账本/价目)在单文件 
 `GET /metrics` 仍独立使用 Bearer token 门禁，不因主体轨引入而开放；身份与静态报价仍不属于 SIGHUP 热更域。
 
 供应商管理页与 keypool gauge 在每次读取时复用 Proxy.Topology() 的当前同一快照，不持启动时 providers/pools 作为热更后的真相；无动态视图注入的管理 handler 保留静态形态用于独立调用与测试。
+
+## 套餐额度档案与计量归因(ADR-0029,迁移 0026/0027,openspec `quota-aware-keypool`)
+
+```sql
+-- 0026:member_quotas 窗口档案(quota 源声明渠道;volc-ark 账户级行落 __account__ 哨兵)
+member_quotas (
+  provider, quota_kind, member_id, window_kind,
+  remaining_milli INTEGER,   -- 剩余度万分比(100000=100%),展示层除 1000 得百分比
+  reset_at TEXT,             -- 可空:上游未提供或格式无法确认时为 NULL;MiMo period.end_at 和 GLM nextResetTime 可解析时填 UTC
+  observed_at TEXT,          -- 观测时刻(新鲜期判定基准,缺省 2h=keypool.FreshnessDefault)
+  source TEXT CHECK (source IN ('passive','active')),
+  PRIMARY KEY (provider, member_id, window_kind)
+)
+-- quota_kind 隔离来源热切换:当前池只恢复匹配 kind,其他 kind 档案随拓扑对账清理。
+-- 部分窗口响应只 upsert 返回窗口,未返回窗口保留原 observed_at,自然陈旧后退出排序。
+-- 0027:usage_logs.upstream_key_id TEXT NULL + (provider, upstream_key_id, created_at) 索引
+-- 归因列:落账行(含失败/断连行)归属实际使用的池成员;NULL 旧行不参与归因聚合
+-- (least_used 排序与逐 key 余额衰减 MemberSpendSince 只计非空且 estimated=0 行)
+```
+
+窗口档案存取在 `internal/store/member_quotas.go`(upsert/按渠道+quota_kind 加载/拓扑孤儿与旧 kind 对账三件套);
+池构建期恢复(`LoadMemberQuotas` → `keypool.LoadWindows`)并对账清理(keep=池成员,
+volc-ark 渠道保留 `__account__`);观测实时入池,被动捕获经有界异步队列落库。部分窗口更新只覆盖实际返回窗口,未返回窗口的 `observed_at` 保持原值。档案可再生,可 drop 回滚。

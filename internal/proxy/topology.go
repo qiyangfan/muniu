@@ -3,6 +3,9 @@
 package proxy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -26,6 +29,8 @@ type topologySnapshot struct {
 	caps        map[governKey]config.ModelCapability
 	nativeResps map[string]bool   // provider 到 native_responses 声明，responses 直通资格，声明制
 	authModes   map[string]string // provider 到 auth 声明(oauth 记录用,lane 收窄判定)
+	quotaKinds  map[string]string // provider 到额度源声明(被动捕获判定;仅 claude-oauth 生效)
+	quotaRevs   map[string]string // provider 到额度拓扑指纹(拒绝热替换前迟到的被动响应)
 	loadedAt    time.Time
 }
 
@@ -43,6 +48,41 @@ func (p *Proxy) Topology() ([]config.Provider, map[string]*keypool.Pool) {
 		return nil, nil
 	}
 	return s.providers, s.pools
+}
+
+// QuotaSource 返回 provider 当前额度 kind、拓扑指纹与对应池(同一原子快照读取),
+// 被动捕获回调据此拒绝额度源热切换后的迟到响应。
+func (p *Proxy) QuotaSource(provider string) (kind, revision string, pool *keypool.Pool, ok bool) {
+	if p == nil {
+		return "", "", nil, false
+	}
+	snap := p.topo.Load()
+	if snap == nil {
+		return "", "", nil, false
+	}
+	kind, ok = snap.quotaKinds[provider]
+	if !ok {
+		return "", "", nil, false
+	}
+	return kind, snap.quotaRevs[provider], snap.pools[provider], true
+}
+
+// TopologyWithClients 返回同一不可变快照内的 provider、pool、出站 client 与额度源指纹。
+// 管理/观测旁路据此一次读取相关状态,避免热替换交界处组合新旧配置。
+func (p *Proxy) TopologyWithClients() ([]config.Provider, map[string]*keypool.Pool,
+	map[string]*http.Client, map[string]string) {
+	if p == nil {
+		return nil, nil, nil, nil
+	}
+	snap := p.topo.Load()
+	if snap == nil {
+		return nil, nil, nil, nil
+	}
+	clients := make(map[string]*http.Client, len(snap.providers))
+	for _, provider := range snap.providers {
+		clients[provider.Name] = p.clientFor(snap, provider.Name)
+	}
+	return snap.providers, snap.pools, clients, snap.quotaRevs
 }
 
 // PreparedTopology 已校验并构建完毕、尚未切换的拓扑快照。
@@ -106,6 +146,8 @@ func (p *Proxy) PrepareTopology(cfg Config,
 		caps:        buildCaps(cfg.Capabilities),
 		nativeResps: buildNativeResps(cfg.Providers),
 		authModes:   buildAuthModes(cfg.Providers),
+		quotaKinds:  buildQuotaKinds(cfg.Providers),
+		quotaRevs:   buildQuotaRevisions(cfg.Providers),
 		loadedAt:    time.Now(),
 	}
 	return prep, nil
@@ -162,6 +204,11 @@ func (p *Proxy) validateTopology(cfg Config) error {
 	// 含渠道内重复账号引用拒绝(凭据同步只达首个同 ID 成员,其余成员冻结)。
 	if vs := config.AuthDeclarationViolations(cfg.Providers, p.oauthCfg); len(vs) > 0 {
 		return fmt.Errorf("拓扑替换被拒绝: auth 声明非法: %s", strings.Join(vs, "; "))
+	}
+	// quota/key_strategy 声明共享校验(与 config.Load 同源 QuotaStrategyViolations):控制面
+	// 拓扑载荷不经 YAML 校验,缺此门则值域契约只在文件源生效,跨源行为劈叉(auth 同因先例)。
+	if vs := config.QuotaStrategyViolations(cfg.Providers); len(vs) > 0 {
+		return fmt.Errorf("拓扑替换被拒绝: quota 声明非法: %s", strings.Join(vs, "; "))
 	}
 	// 拓扑可能来自控制面，须限制在本机 int 可安全处理的数值范围内。
 	for _, prov := range cfg.Providers {
@@ -376,10 +423,23 @@ func providerByName(s *topologySnapshot) map[string]config.Provider {
 // proxy_url 必须入比较：SIGHUP 仅改代理声明时，复用分支会让变更静默失效、探针面与
 // 数据面各读各源劈叉（评审 A1）。auth 同理:声明变更(bearer↔oauth)不改适配器即静默吞掉。
 func providersEqual(a, b config.Provider) bool {
+	return providerCoreEqual(a, b) && equalQuota(a.Quota, b.Quota) && a.KeyStrategy == b.KeyStrategy
+}
+
+// providerCoreEqual 比较已冻结的基础渠道配置。
+func providerCoreEqual(a, b config.Provider) bool {
 	return a.Name == b.Name && a.Adapter == b.Adapter && a.BaseURL == b.BaseURL &&
 		a.NativeMultimodalEmbeddingsURL == b.NativeMultimodalEmbeddingsURL &&
 		a.ProxyURL == b.ProxyURL && a.Auth == b.Auth &&
 		a.Weight == b.Weight && a.Priority == b.Priority && equalKeys(a.Keys, b.Keys)
+}
+
+// equalQuota 额度源声明逐字段相等(nil 与空结构不等:声明从无到有必须重建池)。
+func equalQuota(a, b *config.ProviderQuota) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // equalKeys key 引用列表按序逐项相等。
@@ -402,6 +462,33 @@ func buildAuthModes(provs []config.Provider) map[string]string {
 		if p.Auth == adapter.AuthOAuth {
 			m[p.Name] = p.Auth
 		}
+	}
+	return m
+}
+
+// buildQuotaKinds provider 到额度源声明映射(被动捕获判定用;仅 claude-oauth 消费,
+// 其余声明入表仅为将来观测面预留,择号与捕获不读)。
+func buildQuotaKinds(provs []config.Provider) map[string]string {
+	m := map[string]string{}
+	for _, p := range provs {
+		if p.Quota != nil && p.Quota.Kind != "" && p.Quota.Kind != config.QuotaKindNone {
+			m[p.Name] = p.Quota.Kind
+		}
+	}
+	return m
+}
+
+// buildQuotaRevisions 额度源相关 provider 配置指纹(不含解析后的密钥明文),供响应迟到时
+// 丢弃旧 endpoint/proxy/key 引用配置产生的被动观测。
+func buildQuotaRevisions(provs []config.Provider) map[string]string {
+	m := map[string]string{}
+	for _, p := range provs {
+		if p.Quota == nil || p.Quota.Kind == "" || p.Quota.Kind == config.QuotaKindNone {
+			continue
+		}
+		raw, _ := json.Marshal(p)
+		sum := sha256.Sum256(raw)
+		m[p.Name] = hex.EncodeToString(sum[:])
 	}
 	return m
 }

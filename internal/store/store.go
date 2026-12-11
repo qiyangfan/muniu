@@ -284,7 +284,7 @@ func GetAPIKeyByHash(ctx context.Context, db *sql.DB, hash string) (*APIKey, err
 	return &k, nil
 }
 
-// UsageRow usage_logs 单行，计量落库消费，字段与 DDL 一一对应。
+// UsageRow usage_logs 单行，计量落账消费，字段与 DDL 一一对应。
 type UsageRow struct {
 	ID                  string // UUIDv7 主键，重复投递由 INSERT OR IGNORE 兜底幂等
 	RequestID           string
@@ -293,6 +293,7 @@ type UsageRow struct {
 	Provider            string
 	ModelAlias          string
 	UpstreamModel       string
+	UpstreamKeyID       string // 该次消耗归属的上游池成员 ID(ADR-0029 归因列);空 = 未归因(NULL)
 	Stream              bool
 	Status              string // ok | error | client_cancel
 	ErrorClass          string // 可空
@@ -320,11 +321,11 @@ func InsertUsageBatch(ctx context.Context, db *sql.DB, rows []UsageRow) error {
 	}
 	defer func() { _ = tx.Rollback() }() // Commit 后为 no-op
 	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO usage_logs (
-		id, request_id, tenant_id, api_key_id, provider, model_alias, upstream_model,
+		id, request_id, tenant_id, api_key_id, provider, model_alias, upstream_model, upstream_key_id,
 		stream, status, error_class,
 		prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens, vision_tokens,
 		estimated, cost_credits, currency, latency_first_token_ms, latency_total_ms, created_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		return fmt.Errorf("store: 预编译计量插入: %w", err)
 	}
@@ -343,7 +344,7 @@ func InsertUsageBatch(ctx context.Context, db *sql.DB, rows []UsageRow) error {
 			firstToken = *r.LatencyFirstTokenMs
 		}
 		if _, err := stmt.ExecContext(ctx, r.ID, r.RequestID, r.TenantID, r.APIKeyID, r.Provider,
-			r.ModelAlias, r.UpstreamModel, stream, r.Status, nullIfEmpty(r.ErrorClass),
+			r.ModelAlias, r.UpstreamModel, nullIfEmpty(r.UpstreamKeyID), stream, r.Status, nullIfEmpty(r.ErrorClass),
 			r.PromptTokens, r.CompletionTokens, r.ReasoningTokens, r.CachedTokens, r.VisionTokens,
 			estimated, r.CostCredits, r.Currency, firstToken, r.LatencyTotalMs,
 			r.CreatedAt.UTC().Format(time.RFC3339)); err != nil {

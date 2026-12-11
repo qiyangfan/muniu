@@ -38,6 +38,20 @@
 
 候选耗尽仍失败 → 最终错误信封 `code=all_candidates_failed`;候选列表耗尽的 429/401 类错误在信封 `message` 中如实说明「已尝试全部候选」。**全部候选因桥接豁免跳过且无任何真实上游错误** → 最终信封 `code=bridge_tool_roundtrip_unsupported`(400,自解释文案;upstream-egress-batch 契约)。非流式请求没有「已过首 token」态(首字节前全部可重放)。
 
+## 号池调度策略与订阅 429 证据冷却(ADR-0029,openspec `quota-aware-keypool`)
+
+- **策略声明制**:`providers[].key_strategy` 值域 weighted(缺省,现状 smooth WRR 逐字节不变,
+  金标准回归测试钉住)/sequential(声明序首可用,恢复回队首)/least_used(归因已结算消耗
+  升序,权重决胜,`usage_logs.upstream_key_id` NULL 行不偏置)/remaining(共享窗口最紧剩余度
+  降序,余额代理兜底,币种混杂视同无数据)/soonest_reset(最早未来重置时刻升序,已过重置/
+  陈旧档案视同无排序键)。策略只改 Pick 排序;冷却桶、欠费分桶、EMA、禁用、failover 判定表
+  与换道预算零改动。判据缺失的成员退回 smooth WRR 兜底层(全员无判据时与 weighted 逐字节一致)。
+- **窗口档案**:每成员窗口 `{kind, remaining_percent 0-100, reset_at, observed_at, source}`;有效 = 观测在新鲜期(缺省 2h,`keypool.FreshnessDefault`)内且重置未过。GLM `mcp-monthly` MCP 工具额度保留用于管理面展示,不参与模型排序或 429 重置证据;模型分摊窗口(火山 AFP 模型系数/Anthropic 分模型 7d)也不进择号——池按渠道共享,择号判据不得与请求模型耦合。
+- **订阅 429 证据冷却**:渠道声明 `quota: claude-oauth` 且池内持该成员有效窗口重置证据时,
+  无 Retry-After 的 429 冷却至证据窗口最早未来重置时刻(可超 30min 阶梯上限,持久化沿用
+  ≥5min 规则,重启经 rate 桶恢复);无证据/证据陈旧回落既有阶梯;带 Retry-After 仍优先。
+  订阅窗口 429 不携带 Retry-After(claude-pulse/社区多源交叉),此为误判根修。
+
 ## keypool 欠费桶与冷却持久化(keypool-credit-bucket 契约)
 
 **欠费桶独立于限流桶**:欠费证据(封闭白名单:HTTP 402,或错误体 `type/code = insufficient_quota`,error 嵌套与顶层两种摆位)上报欠费桶——换道语义不变(判定表已按原错误类走完),只改池的跨请求记忆。**文案永不参与判定**(厂商方言逐版本漂移是已知维护陷阱);400+「余额不足」文案是白名单负面用例。欠费桶阶梯 30 分钟起步、连续 ×2、2 小时封顶(封顶只兜无余额源渠道的自愈上界;订阅窗口世界的长阶梯不适用——API key 充值即恢复),一次成功清零阶梯。限流桶语义不变(Retry-After/指数 ×2/30min 上限)。

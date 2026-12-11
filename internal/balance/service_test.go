@@ -579,3 +579,44 @@ func TestLoop_回写回调_负余额与不可知边界(t *testing.T) {
 	env2.start()
 	time.Sleep(120 * time.Millisecond) // 数个评估周期,零回调即断言成立
 }
+
+func TestObserve_逐key衰减按归因消耗(t *testing.T) {
+	// ADR-0029 根修:双 key 渠道各自按归因消耗衰减,不再双计渠道全域消耗;
+	// NULL 归因行(迁移前旧行)与估算行不参与衰减
+	env := newTestEnv(t, 0, "", nil)
+	now := time.Now().UTC()
+	asOf := now.Add(-time.Hour)
+	k1, k2 := int64(100_000_000_000), int64(200_000_000_000)
+	for _, snap := range []store.BalanceSnapshot{
+		{Provider: "ch", KeyID: "k1", Source: "manual", BalanceCredits: &k1, Currency: "CNY", AsOfAt: asOf, UpdatedAt: asOf},
+		{Provider: "ch", KeyID: "k2", Source: "manual", BalanceCredits: &k2, Currency: "CNY", AsOfAt: asOf, UpdatedAt: asOf},
+	} {
+		if err := store.RecordBalanceSuccess(context.Background(), env.db, snap); err != nil {
+			t.Fatalf("种快照: %v", err)
+		}
+	}
+	rows := []store.UsageRow{
+		{ID: "u-k1", RequestID: "r", Provider: "ch", UpstreamModel: "m", UpstreamKeyID: "k1",
+			Status: "ok", CostCredits: 10, Currency: "CNY", CreatedAt: now.Add(-30 * time.Minute)},
+		{ID: "u-k2", RequestID: "r", Provider: "ch", UpstreamModel: "m", UpstreamKeyID: "k2",
+			Status: "ok", CostCredits: 50, Currency: "CNY", CreatedAt: now.Add(-30 * time.Minute)},
+		{ID: "u-k2est", RequestID: "r", Provider: "ch", UpstreamModel: "m", UpstreamKeyID: "k2",
+			Status: "ok", CostCredits: 999, Currency: "CNY", Estimated: true, CreatedAt: now.Add(-30 * time.Minute)},
+		{ID: "u-old", RequestID: "r", Provider: "ch", UpstreamModel: "m",
+			Status: "ok", CostCredits: 777, Currency: "CNY", CreatedAt: now.Add(-30 * time.Minute)},
+	}
+	if err := store.InsertUsageBatch(context.Background(), env.db, rows); err != nil {
+		t.Fatalf("种消耗行: %v", err)
+	}
+	_, keys := env.svc.observe(context.Background(), "ch", now)
+	byKey := map[string]KeyBalance{}
+	for _, kb := range keys {
+		byKey[kb.KeyID] = kb
+	}
+	if byKey["k1"].SpendCredits != 10 {
+		t.Fatalf("k1 应只衰减自身归因消耗 10: %+v", byKey["k1"])
+	}
+	if byKey["k2"].SpendCredits != 50 {
+		t.Fatalf("k2 应只衰减自身归因消耗 50(估算行排除): %+v", byKey["k2"])
+	}
+}

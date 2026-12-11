@@ -104,6 +104,7 @@ type RowParams struct {
 	Provider      string
 	ModelAlias    string
 	UpstreamModel string
+	UpstreamKeyID string // 该次消耗归属的上游池成员 ID(ADR-0029 归因);空 = 未归因(NULL)
 	Stream        bool
 	Status        string // ok | error | client_cancel
 	ErrorClass    string // 可空
@@ -145,6 +146,7 @@ func NewRow(p RowParams) UsageRow {
 		Provider:            p.Provider,
 		ModelAlias:          p.ModelAlias,
 		UpstreamModel:       p.UpstreamModel,
+		UpstreamKeyID:       p.UpstreamKeyID,
 		Stream:              p.Stream,
 		Status:              p.Status,
 		ErrorClass:          p.ErrorClass,

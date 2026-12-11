@@ -48,6 +48,7 @@ func (p *Proxy) attemptNonStream(w http.ResponseWriter, r *http.Request, upstrea
 		return p.classifyTransportErr(w, r, err, &firstTokFired, m)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	p.captureQuotaHeaders(m, resp)
 
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrBody))

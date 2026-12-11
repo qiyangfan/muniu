@@ -151,3 +151,14 @@ Anthropic 桥接的响应侧 `tool_use → tool_calls` 翻译完整;**请求侧�
 配置面落地口径(2026-09-30,openspec change `retire-gemini-adapter-token`):`adapter` 字段**不接受** `gemini`,值域单源为 `adapter.Types()`;Gemini 接入写 `adapter: openai` + 兼容层 base_url,预设目录已按此收录(alias `gemini`)。上方 Usage 表的「Gemini 原生」列仅为原生协议备查,不代表已接入能力。
 
 > **2026-10-11 转正注记(ADR-0015,gemini-native-protocol)**:`adapter: gemini` 以真实实现回归值域单源(原生 REST v1beta 整家实现,真异构桥接型、翻译完整、Bridger 如实声明)——上节口径被本 ADR 取代;「openai 兼容层接入」仍是合法形态(基座直用),两者并存按 provider 配置选择。下方「Gemini 接入方向」节保留为兼容层形态的历史裁决记录。
+
+## Claude OAuth 订阅窗口被动头捕获(quota-aware-keypool 契约,ADR-0029)
+
+捕获点是协议路径:anthropic oauth 渠道(`auth: oauth` + `quota: claude-oauth` 声明配对)
+出站推理 2xx 响应上的 `anthropic-ratelimit-unified-*` 头(5h/7d 利用率 0-1 与 epoch 秒重置;
+逆向多源交叉形态,非官方文档化)在 proxy 出站边界做**存在性门控**后,经装配注入的观察者
+(`proxy.Config.QuotaHeaders`)回传原始头;解析在装配边界(`quota.ParseUnifiedHeaders`),
+池侧立即合并该成员窗口,再经有界异步队列按 quota_kind 落库(source=passive),不阻塞推理响应。Magpie 的同名头由 Claude Code rate-limit event 合成,只佐证字段形态,不证明 Anthropic OAuth 原始响应一定含有这些头;本仓真实 OAuth 捕获仍待凭据验证。纪律:零额外上游请求、零响应转发字节改动、
+头缺失/解析失败零副作用(不冷却/不禁用/不覆写)、捕获的观测不参与错误分类;proxy 不 import
+quota,quota 不 import keypool。旧 topology 的迟到响应遇到额度源切换会被来源 kind 守卫丢弃。主动查询源(GLM/MiniMax/MiMo/OpenCode/火山)形态钉子在
+`conformance/quota/`(出处登记见其 README),解析失败零副作用兜底。MiniMax Token Plan 先查当前 `/v1/token_plan/remains` 并解析数值剩余口径;网络/HTTP/shape 失败时回退官方文档 `/backend/account/token_plan/remains_percent` 字段形态,已用字符串转为剩余度。

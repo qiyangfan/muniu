@@ -1119,6 +1119,42 @@ export interface paths {
         };
         trace?: never;
     };
+    "/admin/v1/quotas": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 套餐额度观测总览(渠道→成员→窗口:剩余百分比/重置/观测时刻/来源/陈旧态;零声明渠道不入列) */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description 渠道额度总览 */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["QuotasResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/v1/balances": {
         parameters: {
             query?: never;
@@ -2679,6 +2715,35 @@ export interface components {
             binary_bytes?: number;
             /** @description true=版本替换(新请求热生效,在途请求旧版本完成) */
             replaced?: boolean;
+        };
+        QuotasResponse: {
+            providers: components["schemas"]["QuotaProvider"][];
+        };
+        QuotaProvider: {
+            /** @description 渠道名 */
+            name: string;
+            /** @description 额度源声明(claude-oauth|glm-plan|minimax-plan|mimo-plan|opencode-go|volc-ark) */
+            kind: string;
+            members: components["schemas"]["QuotaMember"][];
+        };
+        QuotaMember: {
+            /** @description 池成员 ID(env 名或 oauth 账号 id);账户级观测为 __account__ 哨兵 */
+            member_id: string;
+            windows: components["schemas"]["QuotaWindow"][];
+        };
+        QuotaWindow: {
+            /** @description 窗口种类(5h/7d/daily/weekly/monthly/plan 等,源侧归一) */
+            kind: string;
+            /** @description 剩余百分比 0-100(各源已用口径已换算) */
+            remaining_percent: number;
+            /** @description 重置时刻 RFC3339 UTC;源未提供重置字段时缺省 */
+            reset_at?: string;
+            /** @description 观测时刻 RFC3339 UTC */
+            observed_at: string;
+            /** @description passive(被动头捕获)|active(主动查询) */
+            source: string;
+            /** @description 陈旧态(观测超新鲜期或重置已过,调度视同无档案) */
+            stale: boolean;
         };
         BalancesResponse: {
             /** @description 余额观测是否启用(未配置任何渠道余额源时 false) */

@@ -203,6 +203,13 @@ type Pool struct {
 	keys     []*keyState
 	provider string // 持久化行主键一半（WithSink 注入；装配期一次定型，此后只读）
 	sink     CooldownSink
+
+	// 策略化调度状态(ADR-0029,均装配/观测旁路写入,Pick 锁内只读):
+	strategy  Strategy                 // 调度策略(空/weighted = 现状 smooth WRR 逐字节)
+	quotaKind string                   // 渠道额度源声明(claude-oauth 才启用 429 证据冷却)
+	windows   map[string][]WindowObs   // 成员共享窗口档案(按 kind 合并)
+	spent     map[string]int64         // 归因已结算消耗投影(least_used)
+	balances  map[string]memberBalance // 余额投影(remaining 代理)
 }
 
 // cooldownEvent 一次需要落库的冷却状态迁移（≥persistMinCooldown 或清除语义）。
@@ -216,7 +223,11 @@ type cooldownEvent struct {
 
 // NewPool 构造池；weight 缺省 1。
 func NewPool(inputs []KeyInput) *Pool {
-	p := &Pool{}
+	p := &Pool{
+		windows:  map[string][]WindowObs{},
+		spent:    map[string]int64{},
+		balances: map[string]memberBalance{},
+	}
 	for _, in := range inputs {
 		w := in.Weight
 		if w <= 0 {
@@ -227,15 +238,29 @@ func NewPool(inputs []KeyInput) *Pool {
 	return p
 }
 
-// Pick 选一把可用 key：过滤禁用与冷却中，剩余按「有效权重 = weight × max(0.1, EMA)」
-// 做 smooth WRR。全部不可用返回 nil（上层据此判定候选耗尽）；nil 池安全返回 nil。
+// Pick 选一把可用 key：过滤禁用与冷却中,再按声明策略排序——weighted(缺省)做
+// 「有效权重 = weight × max(0.1, EMA)」smooth WRR(与升级前逐字节一致);sequential 取
+// 声明序首可用;least_used/remaining/soonest_reset 按各自判据降/升序(判据缺失按有效
+// 权重兜底,声明序稳定)。全部不可用返回 nil(上层据此判定候选耗尽);nil 池安全返回 nil。
+// 策略只改这里的排序,状态机迁移在 Report 路径,与策略正交。
 func (p *Pool) Pick(now time.Time) *Key {
 	if p == nil {
 		return nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	switch p.strategy {
+	case StrategySequential:
+		return p.pickSequentialLocked(now)
+	case StrategyLeastUsed, StrategyRemaining, StrategySoonestReset:
+		return p.pickRankedLocked(now)
+	default:
+		return p.pickWeightedLocked(now)
+	}
+}
 
+// pickWeightedLocked 现状 smooth WRR(逐字节等价契约,金标准测试钉住,勿改行为)。
+func (p *Pool) pickWeightedLocked(now time.Time) *Key {
 	total := 0.0
 	best := -1
 	bestCur := 0.0
@@ -297,7 +322,13 @@ func (p *Pool) applyOutcomeLocked(st *keyState, outcome Outcome, now time.Time,
 	case OutcomeRateLimited:
 		st.consec429++
 		st.record(false)
-		enterRateCooldown(st, now, retryAfter)
+		// 订阅 429 证据冷却优先(ADR-0029):claude-oauth 渠道、无 Retry-After、持未过期
+		// 窗口重置证据 → 冷却至重置时刻;未采用时既有指数阶梯。只改池记忆,分类/换道零扰动。
+		if retryAfter <= 0 && p.enterEvidenceRateCooldownLocked(st, now) {
+			// 证据采用
+		} else {
+			enterRateCooldown(st, now, retryAfter)
+		}
 		events = append(events, p.persistBucketLocked(st, bucketRate, now))
 	case OutcomeCreditExhausted:
 		st.consecCredit++

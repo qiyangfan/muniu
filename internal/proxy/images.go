@@ -146,7 +146,7 @@ func (p *Proxy) runImageCandidates(tw *trackWriter, r *http.Request, topo *topol
 			continue
 		}
 		st.attempts++
-		m := &meterState{start: time.Now(), status: "ok", deadline: st.deadline}
+		m := &meterState{start: time.Now(), status: "ok", deadline: st.deadline, upstreamKeyID: key.ID}
 		handled, class := runAttemptWithRelease(releaseTrial, func() (bool, failover.ErrorClass) {
 			return p.attemptImages(tw, r, topo.adapters[cand.Provider], cand, key, req, m)
 		})

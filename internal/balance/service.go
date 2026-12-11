@@ -331,7 +331,10 @@ func (s *Service) observe(ctx context.Context, provider string, now time.Time) (
 		if r.BalanceCredits != nil {
 			c := *r.BalanceCredits
 			if r.Currency == s.opts.Settlement && !r.AsOfAt.IsZero() {
-				if sp, serr := store.SpendSince(ctx, s.opts.DB, provider, r.AsOfAt.UTC().Format(time.RFC3339)); serr == nil {
+				// 归因口径(ADR-0029):逐 key 只衰减自身归因消耗;全域 SpendSince 近似在
+				// 多 key 渠道每把 key 双计,根修于此(迁移前 NULL 旧行不计,下次快照刷新精确)
+				if sp, serr := store.MemberSpendSince(ctx, s.opts.DB, provider, r.KeyID,
+					r.AsOfAt.UTC().Format(time.RFC3339)); serr == nil {
 					kb.SpendCredits = sp
 				} else {
 					s.log.Error("快照后消耗聚合失败", "provider", provider, "error_detail", serr.Error())
