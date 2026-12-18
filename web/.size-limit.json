@@ -1,12 +1,12 @@
 {
   "$schema": "https://json.schemastore.org/size-limit.json",
-  "//": "2026-11-20 实测基线:app js 242117 B / css 8116 B(gzip level 9)。limit 即实测字节数(无余量,涨 1 B 即红);新增依赖前先看这里。产物文件名带内容哈希,vite 单入口单 chunk,glob 应恰好命中 1 个文件;scripts/size-gate.mjs 执行。",
+  "//": "2026-12-18 实测基线:app js 260723 B / css 8228 B(gzip level 9);上一基线 2026-11-20(242117 B),差额来自依赖升级(vite 8.4/lucide 1.93/radix 1.9/recharts 3.11)。limit 在实测值上留小幅余量(约 2%),连续增长超余量即红;新增依赖前先看这里。产物文件名带内容哈希,vite 单入口单 chunk,glob 应恰好命中 1 个文件;scripts/size-gate.mjs 执行。",
   "size-limit": [
     {
       "name": "app js (gzip)",
       "path": "dist/assets/index-*.js",
       "gzip": true,
-      "limit": "260000 B"
+      "limit": "266000 B"
     },
     {
       "name": "app css (gzip)",
