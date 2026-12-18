@@ -64,3 +64,21 @@ it("运行时 API 路径与方法正确", async () => {
     JSON.stringify({ action: "cache_purge", params: { all: true }, reason: "r" }),
   );
 });
+
+it("额度总览使用只读 GET 接口", async () => {
+  setToken("tok");
+  const calls: { url: string; init?: RequestInit }[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : input.toString();
+      calls.push({ url, init });
+      return Promise.resolve(new Response('{"providers":[]}', { status: 200 }));
+    }),
+  );
+  await api.quotas();
+  expect(calls).toHaveLength(1);
+  expect(calls[0].url).toBe("/admin/v1/quotas");
+  expect(calls[0].init?.method).toBe("GET");
+  expect(calls[0].init?.body).toBeUndefined();
+});

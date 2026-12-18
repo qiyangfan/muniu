@@ -302,9 +302,9 @@ func TestManagedE2E_快照注册用量命令与只读面(t *testing.T) {
 		t.Fatalf("managed 装配失败: %v", err)
 	}
 	t.Cleanup(cleanup)
-	if !containsRoute(routes, "GET /service/v1/summary") ||
+	if containsRoute(routes, "GET /service/v1/summary") ||
 		!containsRoute(routes, "GET /service/v1/read-projection") {
-		t.Fatalf("service_api 配置后必须注册只读路由: %v", routes)
+		t.Fatalf("service_api 配置后必须只注册投影路由: %v", routes)
 	}
 	ts := httptest.NewServer(handler)
 	t.Cleanup(ts.Close)
@@ -382,13 +382,12 @@ func TestManagedE2E_快照注册用量命令与只读面(t *testing.T) {
 		t.Fatal("运行时日志应可读")
 	}
 
-	// 服务只读 API：认证、脱敏、无凭据
+	// 服务只读 API：旧摘要退役，认证、脱敏、无凭据
 	if code, _ := adminCall(t, ts.URL, "GET", "/service/v1/summary", "", ""); code != 401 {
-		t.Fatalf("服务只读 API 匿名必须 401: %d", code)
+		t.Fatalf("已退役摘要路径匿名必须 401: %d", code)
 	}
-	code, body = adminCall(t, ts.URL, "GET", "/service/v1/summary", managedReadToken, "")
-	if code != 200 || !strings.Contains(body, `"source":"muniu"`) {
-		t.Fatalf("服务只读摘要不符: %d %s", code, body)
+	if code, body := adminCall(t, ts.URL, "GET", "/service/v1/summary", managedReadToken, ""); code != 404 {
+		t.Fatalf("已认证旧摘要路径必须 404: %d %s", code, body)
 	}
 	code, body = adminCall(t, ts.URL, "GET", "/service/v1/read-projection", managedReadToken, "")
 	if code != 200 || !strings.Contains(body, `"service_id":"muniu"`) ||

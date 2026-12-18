@@ -535,26 +535,6 @@ components:
         sections:
           type: object
           additionalProperties: true
-    ServiceSummaryResponse:
-      type: object
-      required: [source, service_id, mode, version, instance_id, domain, control, stale]
-      properties:
-        source: { type: string, enum: [muniu] }
-        service_id: { type: string }
-        mode: { type: string, enum: [standalone, managed] }
-        version: { type: string }
-        instance_id: { type: string }
-        observed_at: { type: string }
-        stale: { type: boolean }
-        runtime:
-          type: object
-          additionalProperties: true
-        domain:
-          type: object
-          additionalProperties: true
-        control:
-          type: object
-          additionalProperties: true
 paths:
   /healthz:
     get:
@@ -1169,18 +1149,6 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/RuntimeLogsResponse"}
-  /service/v1/summary:
-    get:
-      summary: 服务只读摘要（供锦官只读投影；Keycloak service:read 或回环 pre-shared，不含凭据）
-      parameters:
-        - {name: Authorization, in: header, required: true, schema: {type: string}}
-      responses:
-        "200":
-          description: 脱敏摘要
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/ServiceSummaryResponse"}
-        "401": {description: 服务身份无效}
   /service/v1/read-projection:
     get:
       summary: X-01 服务只读投影信封（service_id/version/etag/observed_at/sections；Keycloak service:read 或回环 pre-shared）

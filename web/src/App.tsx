@@ -3,6 +3,7 @@ import {
   Activity,
   ClipboardList,
   ChartColumn,
+  Gauge,
   KeyRound,
   LayoutDashboard,
   Moon,
@@ -28,6 +29,7 @@ import Usage from "./pages/Usage";
 import Providers from "./pages/Providers";
 import Pricing from "./pages/Pricing";
 import Balances from "./pages/Balances";
+import Quotas from "./pages/Quotas";
 import OAuthAccounts from "./pages/OAuthAccounts";
 import Audit from "./pages/Audit";
 import Runtime from "./pages/Runtime";
@@ -153,6 +155,7 @@ const TABS: { key: TabKey; label: string; shortLabel: string; icon: LucideIcon }
   { key: "providers", label: "供应商", shortLabel: "供应商", icon: Server },
   { key: "oauth", label: "订阅账号", shortLabel: "订阅", icon: UserRoundCheck },
   { key: "balances", label: "余额告警", shortLabel: "余额", icon: Wallet },
+  { key: "quotas", label: "套餐额度", shortLabel: "额度", icon: Gauge },
   { key: "pricing", label: "价目管理", shortLabel: "价目", icon: Tags },
   { key: "audit", label: "操作审计", shortLabel: "审计", icon: ClipboardList },
   { key: "runtime", label: "运行时", shortLabel: "运行时", icon: Activity },
@@ -165,6 +168,7 @@ type TabKey =
   | "providers"
   | "oauth"
   | "balances"
+  | "quotas"
   | "pricing"
   | "audit"
   | "runtime";
@@ -273,7 +277,10 @@ export default function App() {
       {/* 移动端顶栏仅保留品牌和主操作；导航移至底部。 */}
       <header className="sticky top-0 z-40 flex h-14 items-center gap-4 border-b border-border bg-card px-4 md:px-6">
         <span className="shrink-0 font-semibold text-primary">木牛 muniu</span>
-        <nav className="hidden items-center gap-1 md:flex" aria-label="主导航">
+        <nav
+          className="hidden min-w-0 flex-1 items-center gap-1 overflow-x-auto md:flex"
+          aria-label="主导航"
+        >
           {visibleTabs.map((t) => (
             <Button
               key={t.key}
@@ -281,13 +288,14 @@ export default function App() {
               variant={activeTab === t.key ? "default" : "ghost"}
               aria-current={activeTab === t.key ? "page" : undefined}
               onClick={() => setTab(t.key)}
+              className="shrink-0 whitespace-nowrap"
             >
               <span className="hidden lg:inline">{t.label}</span>
               <span className="lg:hidden">{t.shortLabel}</span>
             </Button>
           ))}
         </nav>
-        <div className="ml-auto flex items-center gap-1">
+        <div className="ml-auto flex shrink-0 items-center gap-1">
           <span className="max-w-16 truncate text-xs text-muted-foreground sm:max-w-24">
             {actor.kind === "token" ? "共享管理令牌" : actor.name}
           </span>
@@ -303,6 +311,7 @@ export default function App() {
         {activeTab === "providers" && <Providers />}
         {activeTab === "oauth" && <OAuthAccounts />}
         {activeTab === "balances" && <Balances />}
+        {activeTab === "quotas" && <Quotas />}
         {activeTab === "pricing" && <Pricing />}
         {activeTab === "audit" && <Audit />}
         {activeTab === "runtime" && <Runtime />}
@@ -312,31 +321,29 @@ export default function App() {
         className="fixed inset-x-0 bottom-0 z-40 border-t border-border bg-card md:hidden"
         aria-label="主导航"
       >
-        {/* 网格列数随可见页签:8 页签靠窄内距+小字阶在 375 档单排放下,TENANT 两页签各半宽。 */}
-        <div
-          className={cn(
-            "grid pb-[env(safe-area-inset-bottom)]",
-            isTenant ? "grid-cols-2" : "grid-cols-8",
-          )}
-        >
-          {visibleTabs.map((t) => {
-            const active = activeTab === t.key;
-            return (
-              <Button
-                key={t.key}
-                variant="ghost"
-                aria-current={active ? "page" : undefined}
-                onClick={() => setTab(t.key)}
-                className={cn(
-                  "h-auto flex-col gap-1 rounded-none px-1 py-2 text-xs",
-                  active ? "text-primary" : "text-muted-foreground",
-                )}
-              >
-                <t.icon className="size-5" aria-hidden />
-                <span className={cn(active && "font-medium")}>{t.shortLabel}</span>
-              </Button>
-            );
-          })}
+        {/* 移动端导航横向滚动,保留全部适用页签且不挤压标签。 */}
+        <div className="overflow-x-auto pb-[env(safe-area-inset-bottom)]">
+          <div className={cn(isTenant ? "grid grid-cols-2" : "flex w-max min-w-full")}>
+            {visibleTabs.map((t) => {
+              const active = activeTab === t.key;
+              return (
+                <Button
+                  key={t.key}
+                  variant="ghost"
+                  aria-current={active ? "page" : undefined}
+                  onClick={() => setTab(t.key)}
+                  className={cn(
+                    "h-auto flex-col gap-1 rounded-none py-2 text-xs",
+                    isTenant ? "w-full px-1" : "min-w-14 shrink-0 px-2",
+                    active ? "text-primary" : "text-muted-foreground",
+                  )}
+                >
+                  <t.icon className="size-5" aria-hidden />
+                  <span className={cn(active && "font-medium")}>{t.shortLabel}</span>
+                </Button>
+              );
+            })}
+          </div>
         </div>
       </nav>
     </div>

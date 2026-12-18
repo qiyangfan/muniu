@@ -145,13 +145,12 @@ func (p *Proxy) runImageCandidates(tw *trackWriter, r *http.Request, topo *topol
 		if !admitted {
 			continue
 		}
+		p.runLaneAttemptHook(cand.Provider)
 		st.attempts++
 		m := &meterState{start: time.Now(), status: "ok", deadline: st.deadline, upstreamKeyID: key.ID}
-		handled, class := runAttemptWithRelease(releaseTrial, func() (bool, failover.ErrorClass) {
-			return p.attemptImages(tw, r, topo.adapters[cand.Provider], cand, key, req, m)
+		_, class := p.runLaneAttempt(cand.Provider, pool, key, m, releaseTrial, func() (bool, failover.ErrorClass) {
+			return p.attemptImages(tw, r, topo, topo.adapters[cand.Provider], cand, key, req, m)
 		})
-		p.healthLaneOutcome(cand.Provider, class)
-		p.reportKeyOutcome(pool, key, class, handled, m)
 		p.recordImages(r, req.Model, cand, m, cost, currency)
 		if stop, next := p.imageFailureExit(tw, r, class, m); stop {
 			return
@@ -203,10 +202,10 @@ func imageFail(m *meterState, c failover.ErrorClass) (bool, failover.ErrorClass)
 	return true, c
 }
 
-func (p *Proxy) attemptImages(w http.ResponseWriter, r *http.Request, ad adapter.Adapter,
+func (p *Proxy) attemptImages(w http.ResponseWriter, r *http.Request, topo *topologySnapshot, ad adapter.Adapter,
 	cand failover.Candidate, key *keypool.Key, req *protocol.ImageRequest,
 	m *meterState) (bool, failover.ErrorClass) {
-	upstream := p.clientFor(p.topo.Load(), cand.Provider)
+	upstream := p.clientFor(topo, cand.Provider)
 	prep, ok := ad.(adapter.ImagePreparer)
 	if !ok {
 		p.writeError(w, r, protocol.TypeBadRequest, "images_not_supported", "该供应商适配器不支持 images")

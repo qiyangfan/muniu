@@ -1,4 +1,4 @@
-// 服务只读摘要：供锦官只读投影展示 muniu 服务域配置与运行时状态；不含凭据。
+// 服务只读投影数据源：供锦官投影 API 展示服务域配置与运行时状态；不含凭据。
 package main
 
 import (
@@ -13,8 +13,8 @@ import (
 	"github.com/solvela/muniu/internal/version"
 )
 
-// newServiceSummary 构造只读摘要闭包。
-func newServiceSummary(db *sql.DB, rt *control.Runtime, cfg *config.Config, plugins *plugin.Registry,
+// newServiceProjection 构造只读投影 sections 闭包。
+func newServiceProjection(db *sql.DB, rt *control.Runtime, cfg *config.Config, plugins *plugin.Registry,
 	px *proxy.Proxy, started time.Time) func(context.Context) (map[string]any, error) {
 	return func(ctx context.Context) (map[string]any, error) {
 		if err := db.PingContext(ctx); err != nil {

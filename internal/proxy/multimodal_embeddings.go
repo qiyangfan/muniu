@@ -100,6 +100,14 @@ func multimodalCandidates(topo *topologySnapshot, cands []config.Candidate) []fa
 	return fcs
 }
 
+func multimodalPreparer(
+	topo *topologySnapshot,
+	provider string,
+) (adapter.Adapter, adapter.MultimodalEmbeddingPreparer) {
+	ad := topo.adapters[provider]
+	return ad, ad.(adapter.MultimodalEmbeddingPreparer)
+}
+
 // runMultimodalCandidates 候选循环：oauth 收窄、取 key、预算、尝试、按 Decide 动作分支。
 //
 //nolint:cyclop // 候选顺序状态机:跳过/取 key/预算/重试出口必须保持显式
@@ -141,15 +149,13 @@ func (p *Proxy) runMultimodalCandidates(tw *trackWriter, r *http.Request, topo *
 		if !admitted {
 			continue
 		}
+		p.runLaneAttemptHook(cand.Provider)
 		st.attempts++
 		m := &meterState{start: time.Now(), status: "ok", deadline: st.deadline, upstreamKeyID: key.ID}
-		ad := topo.adapters[cand.Provider]
-		prep := ad.(adapter.MultimodalEmbeddingPreparer)
-		handled, class := runAttemptWithRelease(releaseTrial, func() (bool, failover.ErrorClass) {
-			return p.attemptMultimodalEmbeddings(tw, r, ad, prep, cand, key, req, m)
+		ad, prep := multimodalPreparer(topo, cand.Provider)
+		_, class := p.runLaneAttempt(cand.Provider, pool, key, m, releaseTrial, func() (bool, failover.ErrorClass) {
+			return p.attemptMultimodalEmbeddings(tw, r, topo, ad, prep, cand, key, req, m)
 		})
-		p.healthLaneOutcome(cand.Provider, class)
-		p.reportKeyOutcome(pool, key, class, handled, m)
 		if m.upstreamStatus != 0 {
 			lastUpstream = m
 		}
@@ -206,11 +212,15 @@ func (p *Proxy) finishMultimodalExhausted(tw *trackWriter, r *http.Request, st *
 	p.writeError(tw, r, classToType(st.last), "all_candidates_failed", "上游供应商暂时不可用,已尝试全部支持的候选")
 }
 
-func (p *Proxy) attemptMultimodalEmbeddings(w http.ResponseWriter, r *http.Request, ad adapter.Adapter,
+func (p *Proxy) attemptMultimodalEmbeddings(
+	w http.ResponseWriter,
+	r *http.Request,
+	topo *topologySnapshot,
+	ad adapter.Adapter,
 	prep adapter.MultimodalEmbeddingPreparer, cand failover.Candidate, key *keypool.Key,
 	req *protocol.MultimodalEmbeddingRequest, m *meterState) (bool, failover.ErrorClass) {
 	m.stream = false
-	upstream := p.clientFor(p.topo.Load(), cand.Provider)
+	upstream := p.clientFor(topo, cand.Provider)
 	m.normalize = func(raw json.RawMessage) (protocol.Usage, error) {
 		return prep.NormalizeMultimodalEmbeddingUsage(raw, cand.Model)
 	}

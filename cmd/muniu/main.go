@@ -16,7 +16,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -133,6 +132,11 @@ type routeEntry struct {
 func assemble(ctx context.Context, cfg *config.Config, cfgPath string, logger *slog.Logger) (
 	http.Handler, []string, func(), error,
 ) {
+	outboundClients := newOutboundClientRegistry(cfg.Server.Timeouts.DialDuration())
+	closeOutboundClients := outboundClients.close
+	defer func() {
+		closeOutboundClients()
+	}()
 	startedAt := time.Now()
 	ring := logging.NewRing(200)
 	logger = slog.New(logging.NewTeeHandler(logger.Handler(), ring))
@@ -183,11 +187,11 @@ func assemble(ctx context.Context, cfg *config.Config, cfgPath string, logger *s
 		registry: deps.registry, pools: pools, buildPool: buildPool,
 		pricingDir: pricingDir, imageDir: imageDir, settlement: settlement,
 		cacheInst: cacheInst, tenantSw: tenantSw, pluginReg: pluginReg, tpmRecorder: tpmRecorder,
-		quotaHeaders: quotaHeaders, onProxyReady: quotaProxyReady,
+		quotaHeaders: quotaHeaders, onProxyReady: quotaProxyReady, outboundClients: outboundClients,
 	})
 	// 余额观测评估循环:渠道级余额源声明驱动,声明变更属非热更域(需重启生效)。
 	balanceSvc, err := newBalanceService(ctx, cfg, db, alerts, logger,
-		func() *proxy.Proxy { return chatProxy }, settlement)
+		func() *proxy.Proxy { return chatProxy }, settlement, outboundClients)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -204,6 +208,7 @@ func assemble(ctx context.Context, cfg *config.Config, cfgPath string, logger *s
 		client: controlClient, keys: controlKeys, px: chatProxy, buildPool: buildPool,
 		pricingDir: pricingDir, imageDir: imageDir, settlement: settlement, fxMilli: pricing.fxMilli,
 		verifier: verifier, quotas: quotas, cache: cacheInst, startedAt: startedAt,
+		outboundClients: outboundClients,
 	})
 	if err != nil {
 		return nil, nil, nil, err
@@ -226,7 +231,9 @@ func assemble(ctx context.Context, cfg *config.Config, cfgPath string, logger *s
 
 	root, declared, cleanup := finishAssembly(ctx, cfg, logger, db, pipeline, chatProxy, entries,
 		adminHandler, adminToken, refreshPricing, cacheInst, late, embedKey,
-		pluginReg, balanceSvc, healthMgr, oauthCancel, verifier, controlRuntime, serviceHandler)
+		pluginReg, balanceSvc, healthMgr, oauthCancel, verifier, controlRuntime, serviceHandler,
+		outboundClients)
+	closeOutboundClients = func() {}
 	return root, declared, cleanup, nil
 }
 
@@ -237,9 +244,9 @@ func newServiceHandler(cfg *config.Config, db *sql.DB, rt *control.Runtime, plug
 		return nil
 	}
 	deps := serviceapi.Deps{
-		Token:   cfg.ServiceAPI.Token,
-		Summary: newServiceSummary(db, rt, cfg, plugins, px, startedAt),
-		Logger:  logger,
+		Token:      cfg.ServiceAPI.Token,
+		Projection: newServiceProjection(db, rt, cfg, plugins, px, startedAt),
+		Logger:     logger,
 	}
 	if cfg.ServiceAPI.Keycloak() {
 		deps.Verifier = oidc.NewServiceVerifier(oidc.ServiceTokenConfig{
@@ -354,7 +361,7 @@ func finishAssembly(ctx context.Context, cfg *config.Config, logger *slog.Logger
 	refreshPricing func() error, cacheInst *semantic.Cache, late *lateEmbedder, embedKey string,
 	pluginReg *plugin.Registry, balanceSvc *balance.Service, healthMgr *health.Manager,
 	oauthCancel func(), verifier *auth.Verifier, controlRuntime *control.Runtime,
-	serviceHandler http.Handler) (http.Handler, []string, func()) {
+	serviceHandler http.Handler, outboundClients *outboundClientRegistry) (http.Handler, []string, func()) {
 	// 可观测：启用且管理 token 已配置时暴露 /metrics；token 门禁恒时比较防时序侧信道，
 	// Recover 防仪表函数 panic 裸断连接。无 token 不挂载。
 	metricsEnabled := newMetrics(ctx, cfg, adminToken, db, pipeline, px, logger)
@@ -368,7 +375,7 @@ func finishAssembly(ctx context.Context, cfg *config.Config, logger *slog.Logger
 		bindEmbedder(late, root, embedKey)
 	}
 	return root, declared, newCleanup(late, pluginReg, balanceSvc, healthMgr, oauthCancel, verifier,
-		pipeline, controlRuntime)
+		pipeline, controlRuntime, outboundClients)
 }
 
 // refreshPricingDirectory 重建价目表并原子替换运行目录。
@@ -428,13 +435,6 @@ func newFederation(cfg *config.Config, db *sql.DB, logger *slog.Logger) *oidc.Re
 	return rp
 }
 
-// startHealth 启用时启动探针循环。
-func startHealth(mgr *health.Manager) {
-	if mgr != nil {
-		mgr.Start()
-	}
-}
-
 // mountRoutes 注册业务路由、管理面与控制台、/metrics。
 // 模式只在路由表写一次；/admin/v1/ 为子树挂载，模式集由 admin.Routes() 回报，
 // /console/ 静态资源不计入 declared 模式集。
@@ -457,7 +457,7 @@ func mountRoutes(
 	}
 	if serviceHandler != nil {
 		root.Handle("/service/v1/", server.Chain(serviceHandler, server.RequestID, server.Recover(logger)))
-		declared = append(declared, "GET /service/v1/summary", "GET /service/v1/read-projection")
+		declared = append(declared, "GET /service/v1/read-projection")
 	}
 	if metricsEnabled {
 		root.Handle("GET /metrics", server.Recover(logger)(metricsHandler(adminToken)))
@@ -485,7 +485,7 @@ func metricsHandler(adminToken string) http.Handler {
 // newCleanup 退出前排干计量存量并停环；os.Exit 不执行 defer，故显式返回闭包。
 func newCleanup(late *lateEmbedder, plugins *plugin.Registry, balanceSvc *balance.Service,
 	healthMgr *health.Manager, oauthCancel func(), verifier *auth.Verifier, pipeline *metering.Pipeline,
-	controlRuntime *control.Runtime) func() {
+	controlRuntime *control.Runtime, outboundClients *outboundClientRegistry) func() {
 	return func() {
 		late.set(func(context.Context, string, string) ([]float32, error) {
 			return nil, errors.New("已关闭")
@@ -507,28 +507,8 @@ func newCleanup(late *lateEmbedder, plugins *plugin.Registry, balanceSvc *balanc
 		}
 		verifier.Close()
 		_ = pipeline.Close() // 退出前排干计量存量
+		outboundClients.close()
 	}
-}
-
-// outboundClientCache 渠道出站代理 client 缓存:按声明 URL 缓存独立 client,
-// 探针(动态拓扑)与余额查询(装配期)共用;缓存键=声明的 proxy_url,数量受配置面约束。
-var outboundClientCache sync.Map
-
-// outboundDial 探针/余额出站 client 的拨号超时,与数据面同一口径(装配期一次定型)。
-var outboundDial time.Duration
-
-// outboundClient 解析渠道出站代理 client(探针 Sources 闭包动态消费);解析失败返回错误
-// 由调用方按场景降级(探针回默认 client 并告警,余额装配启动即失败)。
-func outboundClient(raw string, dial time.Duration) (*http.Client, error) {
-	if v, ok := outboundClientCache.Load(raw); ok {
-		return v.(*http.Client), nil
-	}
-	cl, err := proxy.ProxiedClient(raw, dial)
-	if err != nil {
-		return nil, err
-	}
-	outboundClientCache.Store(raw, cl)
-	return cl, nil
 }
 
 // cooldownSink keypool 冷却持久化出口(store 实现):欠费桶全程/rate 长冷却的迁移落库。
@@ -613,24 +593,25 @@ func newRuntimeDeps(ctx context.Context, cfg *config.Config, logger *slog.Logger
 
 // proxyAssembly proxy 及其后台循环的装配输入。
 type proxyAssembly struct {
-	cfg          *config.Config
-	cfgPath      string
-	logger       *slog.Logger
-	db           *sql.DB
-	alerts       *alerting.Notifier
-	pipeline     *metering.Pipeline
-	registry     *adapter.Registry
-	pools        map[string]*keypool.Pool
-	buildPool    func(config.Provider) (*keypool.Pool, adapter.Adapter, error)
-	pricingDir   *metering.PricingDirectory
-	imageDir     *metering.ImagePriceDirectory
-	settlement   string
-	cacheInst    *semantic.Cache
-	tenantSw     func(context.Context, string) bool
-	pluginReg    *plugin.Registry
-	tpmRecorder  ratelimit.TPMRecorder
-	quotaHeaders func(provider, sourceKind, revision, keyID string, header http.Header) // 额度被动捕获观察者(ADR-0029)
-	onProxyReady func(*proxy.Proxy)                                                     // 装配指针发布(健康探针/观测回调 start 前)
+	cfg             *config.Config
+	cfgPath         string
+	logger          *slog.Logger
+	outboundClients *outboundClientRegistry
+	db              *sql.DB
+	alerts          *alerting.Notifier
+	pipeline        *metering.Pipeline
+	registry        *adapter.Registry
+	pools           map[string]*keypool.Pool
+	buildPool       func(config.Provider) (*keypool.Pool, adapter.Adapter, error)
+	pricingDir      *metering.PricingDirectory
+	imageDir        *metering.ImagePriceDirectory
+	settlement      string
+	cacheInst       *semantic.Cache
+	tenantSw        func(context.Context, string) bool
+	pluginReg       *plugin.Registry
+	tpmRecorder     ratelimit.TPMRecorder
+	quotaHeaders    func(provider, sourceKind, revision, keyID string, header http.Header) // 额度被动捕获观察者(ADR-0029)
+	onProxyReady    func(*proxy.Proxy)                                                     // 装配指针发布(健康探针/观测回调 start 前)
 }
 
 // newProxyRuntime 装配 proxy 并按序启动健康/oauth/拓扑/SIGHUP 循环。
@@ -639,7 +620,8 @@ type proxyAssembly struct {
 // happens-before（探针首轮不会与装配写竞争，也不会打到装配前的 nil 拓扑）。
 func newProxyRuntime(ctx context.Context, a proxyAssembly) (*proxy.Proxy, *health.Manager, *oauth.Flow, func()) {
 	var px *proxy.Proxy
-	healthMgr := newHealthManager(ctx, a.cfg, a.alerts, a.logger, func() *proxy.Proxy { return px })
+	healthMgr := newHealthManager(ctx, a.cfg, a.alerts, a.logger,
+		func() *proxy.Proxy { return px }, a.outboundClients)
 	px = proxy.New(proxy.Config{
 		QuotaHeaders: a.quotaHeaders,
 		Registry:     a.registry,
@@ -670,15 +652,16 @@ func newProxyRuntime(ctx context.Context, a proxyAssembly) (*proxy.Proxy, *healt
 		Health:                   healthMgr,
 		Logger:                   a.logger,
 	})
+	providers, _ := px.Topology()
+	a.outboundClients.syncTopology(providers)
 	if a.onProxyReady != nil {
 		a.onProxyReady(px)
 	}
-	outboundDial = a.cfg.Server.Timeouts.DialDuration() // 探针/余额出站代理与数据面建连超时同口径
 	startHealth(healthMgr)
 	// oauth 刷新器同序启动(oauth 段未声明时零开销零 goroutine);flow 交管理面授权端点,
 	// cancel 挂 cleanup 随退出停环。
 	oauthFlow, oauthCancel := startOAuthRefresher(ctx, a.cfg, a.db, px, a.logger)
-	startSighupReload(a.cfgPath, a.cfg.ControlPlane.Managed(), a.logger, px, a.buildPool)
+	startSighupReload(a.cfgPath, a.cfg.ControlPlane.Managed(), a.logger, px, a.buildPool, a.outboundClients)
 	return px, healthMgr, oauthFlow, oauthCancel
 }
 
@@ -1156,134 +1139,12 @@ func registerPlugin(ctx context.Context, reg *plugin.Registry, pc config.PluginC
 	return nil
 }
 
-// halfOpenMaxInflight nil=缺省(-1 交由 Manager 兜底 1),0=不限。
-func halfOpenMaxInflight(v *int) int {
-	if v == nil {
-		return -1
-	}
-	return *v
-}
-
-// newHealthManager 构造上游健康观测；显式关闭时返回 nil。
-func newHealthManager(
-	ctx context.Context, cfg *config.Config, alerts *alerting.Notifier, logger *slog.Logger,
-	proxyRef func() *proxy.Proxy,
-) *health.Manager {
-	if cfg.Health.Enabled != nil && !*cfg.Health.Enabled {
-		return nil
-	}
-	base := healthChannelBase(cfg)
-	mgr := health.NewManager(ctx, health.Options{
-		Interval:            time.Duration(cfg.Health.ProbeIntervalSec) * time.Second,
-		Timeout:             time.Duration(cfg.Health.ProbeTimeoutSec) * time.Second,
-		FailureThreshold:    cfg.Health.FailureThreshold,
-		OpenFor:             time.Duration(cfg.Health.OpenSeconds) * time.Second,
-		SwitchWindow:        time.Duration(cfg.Health.SwitchWindowSec) * time.Second,
-		SwitchMinSamples:    cfg.Health.SwitchMinSamples,
-		SwitchRateMilli:     cfg.Health.SwitchRateMilli,
-		HalfOpenMaxInflight: halfOpenMaxInflight(cfg.Health.HalfOpenMaxInflight),
-		PassiveWindow:       time.Duration(cfg.Health.PassiveWindowSec) * time.Second,
-		PassiveMinSamples:   cfg.Health.PassiveMinSamples,
-		PassiveRateMilli:    cfg.Health.PassiveRateMilli,
-		Logger:              logger,
-		Sources:             healthSources(base, proxyRef, logger),
-		Emit:                healthEmitter(alerts),
-	})
-	logger.Info("上游健康观测已启用", "free_probe", cfg.Health.FreeProbeEnabled == nil || *cfg.Health.FreeProbeEnabled)
-	return mgr
-}
-
-// healthChannelBase 按 YAML 声明构造渠道探测基线（全渠道入 Sources）。
-//
-// 无 key 渠道零探针载体，但被动统计与状态推进（open 计时到期转半开）依赖周期 tick
-// 触达——排除在外会让被动降级永不进入试探期，即永久熔断。
-func healthChannelBase(cfg *config.Config) map[string]health.Channel {
-	base := make(map[string]health.Channel, len(cfg.Providers))
-	for _, p := range cfg.Providers {
-		ch := health.Channel{Name: p.Name, Adapter: p.Adapter, BaseURL: p.BaseURL, Auth: p.Auth}
-		ch.FreeProbe = freeProbeEnabled(cfg, p) && health.ProbeSupported(p.Adapter) && len(p.Keys) > 0
-		if p.Health != nil && p.Health.ProbeModel != "" && len(p.Keys) > 0 && health.InferenceProbeSupported(p.Adapter) {
-			ch.ProbeModel = p.Health.ProbeModel
-		}
-		base[p.Name] = ch
-	}
-	return base
-}
-
-// freeProbeEnabled 渠道级退订优先于全局缺省。
-func freeProbeEnabled(cfg *config.Config, p config.Provider) bool {
-	free := cfg.Health.FreeProbeEnabled == nil || *cfg.Health.FreeProbeEnabled
-	if p.Health != nil && p.Health.FreeProbe != nil {
-		free = *p.Health.FreeProbe
-	}
-	return free
-}
-
-// healthSources 运行期按拓扑快照映射探针目标；首轮早于 proxy 装配完成时返回空集。
-func healthSources(
-	base map[string]health.Channel, proxyRef func() *proxy.Proxy, logger *slog.Logger,
-) func() map[string]health.Channel {
-	return func() map[string]health.Channel {
-		px := proxyRef()
-		if px == nil {
-			return nil // 首轮探针早于 proxy 装配完成:空集跳过,下一轮拓扑已就绪
-		}
-		providers, pools := px.Topology()
-		out := make(map[string]health.Channel, len(base))
-		for _, p := range providers {
-			ch, ok := healthChannelSnapshot(base, p, pools[p.Name].ProbeKeys(time.Now()), logger)
-			if ok {
-				out[p.Name] = ch
-			}
-		}
-		return out
-	}
-}
-
-// healthChannelSnapshot 生成单渠道探针快照；热替换新增渠道无基线时跳过。
-func healthChannelSnapshot(
-	base map[string]health.Channel, p config.Provider, keys []keypool.ProbeKey, logger *slog.Logger,
-) (health.Channel, bool) {
-	ch, ok := base[p.Name]
-	if !ok {
-		return health.Channel{}, false // 热替换新增渠道的探针声明需重启生效(与余额源同口径)
-	}
-	if p.ProxyURL != "" {
-		// 渠道声明出站代理:探针与推理同路出站(代理不可达计入探针失败,与数据面同口径)
-		if cl, err := outboundClient(p.ProxyURL, outboundDial); err == nil {
-			ch.Outbound = cl
-		} else {
-			logger.Warn("渠道出站代理解析失败,探针走默认出站", "provider", p.Name, "error", err.Error())
-		}
-	}
-	for _, kv := range keys {
-		ch.Keys = append(ch.Keys, health.ChannelKey{ID: kv.ID, Value: kv.Value})
-	}
-	return ch, true
-}
-
-// healthEmitter 健康事件 → 告警。
-func healthEmitter(alerts *alerting.Notifier) func(health.Event) {
-	return func(e health.Event) {
-		switch e.Kind {
-		case "provider_degraded":
-			alerts.EmitContext("provider_degraded:"+e.Provider, "warning", e.Summary,
-				map[string]any{"provider": e.Provider, "reason": e.Reason})
-		case "provider_recovered":
-			alerts.EmitContext("provider_recovered:"+e.Provider, "info", e.Summary,
-				map[string]any{"provider": e.Provider})
-		case "switch_rate_exceeded":
-			alerts.EmitContext("switch_rate_exceeded:"+e.Provider, "warning", e.Summary,
-				map[string]any{"alias": e.Provider})
-		}
-	}
-}
-
 // startSighupReload 监听 SIGHUP 重读配置。只有拓扑域热更；auth/metrics/刷盘参数/
 // 管理面/静态价目/告警/日志与超时变更需重启。managed 下拓扑归控制面快照，忽略 SIGHUP。
 func startSighupReload(
 	cfgPath string, managed bool, logger *slog.Logger, px *proxy.Proxy,
 	build func(config.Provider) (*keypool.Pool, adapter.Adapter, error),
+	outboundClients *outboundClientRegistry,
 ) {
 	sighup := make(chan os.Signal, 1)
 	signal.Notify(sighup, syscall.SIGHUP)
@@ -1293,7 +1154,7 @@ func startSighupReload(
 				logger.Warn("managed 模式下拓扑由控制面快照管理,忽略 SIGHUP 拓扑重载")
 				continue
 			}
-			if err := reloadTopology(cfgPath, logger, px, build); err != nil {
+			if err := reloadTopology(cfgPath, logger, px, build, outboundClients); err != nil {
 				logger.Warn("SIGHUP 拓扑重载失败,保持当前快照", "error_detail", err.Error())
 			}
 		}
@@ -1304,6 +1165,7 @@ func startSighupReload(
 func reloadTopology(
 	cfgPath string, logger *slog.Logger, px *proxy.Proxy,
 	build func(config.Provider) (*keypool.Pool, adapter.Adapter, error),
+	outboundClients *outboundClientRegistry,
 ) error {
 	newCfg, err := config.Load(cfgPath)
 	if err != nil {
@@ -1317,182 +1179,11 @@ func reloadTopology(
 	if err != nil {
 		return err
 	}
+	providers, _ := px.Topology()
+	outboundClients.syncTopology(providers)
 	logger.Info("SIGHUP 配置已热加载", "reused", stats.Reused,
 		"created", stats.Created, "removed", stats.Removed)
 	return nil
-}
-
-// newBalanceService 构造并启动余额观测；未声明任何余额源时返回 nil。
-//
-// 凭证解析与查询器构造一次性完成于装配期（缺凭证启动即失败，与 key env 同纪律）；
-// 运行期经拓扑快照动态映射 key（热替换感知），余额查询不触 Pick/Report。
-func newBalanceService(ctx context.Context, cfg *config.Config, db *sql.DB,
-	alerts *alerting.Notifier, logger *slog.Logger,
-	proxyRef func() *proxy.Proxy, settlement string) (*balance.Service, error) {
-	if cfg.Balance.Enabled != nil && !*cfg.Balance.Enabled {
-		return nil, nil
-	}
-	base, err := balanceBindings(cfg)
-	if err != nil {
-		return nil, err
-	}
-	if len(base) == 0 {
-		return nil, nil
-	}
-	svc := balance.NewService(ctx, balance.Options{
-		DB: db, Notifier: alerts, Logger: logger,
-		OnKeyEvaluated:   balanceKeyEvaluated(proxyRef),
-		Interval:         time.Duration(cfg.Balance.EvalIntervalSec) * time.Second,
-		PollTimeout:      time.Duration(cfg.Balance.PollTimeoutSec) * time.Second,
-		WindowDays:       cfg.Balance.BurnWindowDays,
-		MinSampleDays:    cfg.Balance.BurnMinDays,
-		TierHours:        cfg.Balance.TierHours,
-		RearmMilli:       cfg.Balance.RearmRatioMilli,
-		FailureThreshold: cfg.Balance.FailureThreshold,
-		SpikeRatioMilli:  *cfg.Balance.BurnSpikeRatioMilli,
-		DropRatioMilli:   *cfg.Balance.DropRatioMilli,
-		Settlement:       settlement,
-		Sources:          balanceSources(base, proxyRef, logger),
-	})
-	svc.Start()
-	logger.Info("余额观测已启用", "providers", len(base))
-	return svc, nil
-}
-
-// balanceBindings 按渠道声明构造余额绑定基线。
-func balanceBindings(cfg *config.Config) (map[string]balance.ChannelBinding, error) {
-	out := make(map[string]balance.ChannelBinding, len(cfg.Providers))
-	for _, p := range cfg.Providers {
-		binding, ok, err := balanceBinding(p)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			out[p.Name] = binding
-		}
-	}
-	return out, nil
-}
-
-// balanceBinding 构造单渠道余额绑定；未声明余额源时 ok=false。
-func balanceBinding(p config.Provider) (balance.ChannelBinding, bool, error) {
-	pb := p.Balance
-	if pb == nil || pb.Source == "" || pb.Source == balance.SourceNone {
-		return balance.ChannelBinding{}, false, nil
-	}
-	binding := balance.ChannelBinding{Kind: pb.Source}
-	if pb.Below != "" {
-		v, err := metering.ParsePrice(pb.Below)
-		if err != nil { // config 校验已保证,防御分支
-			return balance.ChannelBinding{}, false, fmt.Errorf("渠道 %s balance.below 解析失败: %w", p.Name, err)
-		}
-		binding.BelowCredits = &v
-	}
-	// 渠道声明出站代理:余额查询与推理/探针同路出站,统一经 outboundClient 缓存
-	//(同 URL 单实例,连接池共用);解析失败启动即失败,不让渠道悄悄直连。
-	var bcl *http.Client
-	if p.ProxyURL != "" {
-		cl, err := outboundClient(p.ProxyURL, outboundDial)
-		if err != nil {
-			return balance.ChannelBinding{}, false, fmt.Errorf("渠道 %s 出站代理解析失败: %w", p.Name, err)
-		}
-		bcl = cl
-	}
-	if err := fillBalanceQuerier(&binding, p, pb, bcl); err != nil {
-		return balance.ChannelBinding{}, false, err
-	}
-	return binding, true, nil
-}
-
-// fillBalanceQuerier 按余额源类型补齐查询器或币种。
-func fillBalanceQuerier(
-	binding *balance.ChannelBinding, p config.Provider, pb *config.ProviderBalance, client *http.Client,
-) error {
-	switch {
-	case balance.IsBearer(pb.Source):
-		// billing-compat 的币种不可自描述(new-api 随站点显示配置而变),经配置显式声明;
-		// 其余 Bearer 源忽略该字段(config 校验已拒绝)。
-		q, err := balance.ForWithClient(pb.Source, balance.SourceConfig{
-			BaseURL:  p.BaseURL,
-			Currency: strings.ToUpper(pb.Currency),
-		}, client)
-		if err != nil {
-			return fmt.Errorf("渠道 %s 余额源构造失败: %w", p.Name, err)
-		}
-		binding.Querier = q
-	case pb.Source == balance.SourceManual:
-		binding.Currency = strings.ToUpper(pb.Currency)
-	default: // 云账务:凭证只经环境变量进内存,不入日志与配置态
-		ak, sk := os.Getenv(pb.AccessKeyEnv), os.Getenv(pb.SecretKeyEnv)
-		if ak == "" || sk == "" {
-			return fmt.Errorf("渠道 %s 的余额凭证环境变量未设置(%s/%s)", p.Name, pb.AccessKeyEnv, pb.SecretKeyEnv)
-		}
-		q, err := balance.ForWithClient(pb.Source, balance.SourceConfig{AccessKey: ak, SecretKey: sk}, client)
-		if err != nil {
-			return fmt.Errorf("渠道 %s 余额源构造失败: %w", p.Name, err)
-		}
-		binding.Querier = q
-	}
-	return nil
-}
-
-// balanceKeyEvaluated 逐 key 余额回写(credit 桶联动):欠费 → 池冷却让位(幂等),
-// 充值 → 提前释放;metrics 双记,与 upstream 侧 cause 分列。
-func balanceKeyEvaluated(proxyRef func() *proxy.Proxy) func(string, string, bool, time.Time) {
-	return func(provider, keyID string, exhausted bool, now time.Time) {
-		if exhausted {
-			proxy.CreditEvents.Inc("balance", "enter")
-		} else {
-			proxy.CreditEvents.Inc("balance", "release")
-		}
-		px := proxyRef()
-		if px == nil {
-			return
-		}
-		_, pools := px.Topology()
-		if pool := pools[provider]; pool != nil {
-			pool.RecordCreditExhausted(keyID, exhausted, now)
-		}
-	}
-}
-
-// balanceSources 运行期按拓扑快照映射余额绑定。
-func balanceSources(
-	base map[string]balance.ChannelBinding, proxyRef func() *proxy.Proxy, logger *slog.Logger,
-) func() map[string]balance.ChannelBinding {
-	return func() map[string]balance.ChannelBinding {
-		providers, pools := proxyRef().Topology()
-		out := make(map[string]balance.ChannelBinding, len(base))
-		for _, p := range providers {
-			binding, ok := balanceSnapshot(base, p, pools[p.Name].Snapshot(), logger)
-			if ok {
-				out[p.Name] = binding
-			}
-		}
-		return out
-	}
-}
-
-// balanceSnapshot 生成单渠道余额快照；热替换新增渠道的余额源需重启生效。
-func balanceSnapshot(
-	base map[string]balance.ChannelBinding, p config.Provider, keys []keypool.KeyView, logger *slog.Logger,
-) (balance.ChannelBinding, bool) {
-	binding, ok := base[p.Name]
-	if !ok {
-		// 未声明余额源的渠道属常态,静默跳过不产生日志噪音
-		if pb := p.Balance; pb != nil && pb.Source != "" && pb.Source != balance.SourceNone {
-			logger.Warn("渠道余额源声明需重启生效", "provider", p.Name)
-		}
-		return balance.ChannelBinding{}, false
-	}
-	if !balance.IsBearer(binding.Kind) {
-		binding.Keys = []balance.ChannelKey{{ID: store.AccountKeyID}}
-		return binding, true
-	}
-	for _, kv := range keys {
-		binding.Keys = append(binding.Keys, balance.ChannelKey{ID: kv.ID, Value: kv.Value, Disabled: kv.Disabled})
-	}
-	return binding, true
 }
 
 // newVerifier 构造业务鉴权器（平台 key 解析 + 控制快照吊销名单）。

@@ -129,18 +129,13 @@ func (p *Proxy) runEmbeddingCandidates(tw *trackWriter, r *http.Request, topo *t
 		if !admitted {
 			continue
 		}
+		p.runLaneAttemptHook(cand.Provider)
 		st.attempts++
 		m := &meterState{start: time.Now(), status: "ok", deadline: st.deadline, upstreamKeyID: key.ID}
-		defer func() {
-			p.record(r, req.Model, cand.Model, cand, string(req.Input), m)
-		}()
-		handled, class := runAttemptWithRelease(releaseTrial, func() (bool, failover.ErrorClass) {
-			return p.attemptEmbeddings(tw, r, cand, key, req, m)
+		_, class := p.runLaneAttempt(cand.Provider, pool, key, m, releaseTrial, func() (bool, failover.ErrorClass) {
+			return p.attemptEmbeddings(tw, r, topo, cand, key, req, m)
 		})
-		p.healthLaneOutcome(cand.Provider, class)
-		if pool != nil {
-			p.reportKeyOutcome(pool, key, class, handled, m)
-		}
+		p.record(r, req.Model, cand.Model, cand, string(req.Input), m)
 		if stop, next := p.embeddingFailureExit(tw, r, class, m); stop {
 			return
 		} else if next {
@@ -191,15 +186,18 @@ func (p *Proxy) finishEmbeddingExhausted(tw *trackWriter, r *http.Request, st *l
 }
 
 // attemptEmbeddings 单候选非流式透传：2xx 整包回写并计量 usage；非 2xx 只归类不写信封，交耗尽路径输出。
-func (p *Proxy) attemptEmbeddings(w http.ResponseWriter, r *http.Request, cand failover.Candidate,
+func (p *Proxy) attemptEmbeddings(
+	w http.ResponseWriter,
+	r *http.Request,
+	topo *topologySnapshot,
+	cand failover.Candidate,
 	key *keypool.Key, req *protocol.EmbeddingRequest, m *meterState) (bool, failover.ErrorClass) {
 	m.stream = false
-	snap := p.topo.Load()
-	adI, ok := snap.adapters[cand.Provider]
+	adI, ok := topo.adapters[cand.Provider]
 	if !ok {
 		return true, failover.ClassUnknown
 	}
-	upstream := p.clientFor(snap, cand.Provider)
+	upstream := p.clientFor(topo, cand.Provider)
 	prep, ok := adI.(adapter.EmbeddingPreparer)
 	if !ok {
 		// 适配器不支持 embeddings 时直接返回参数错误，不尝试换道。

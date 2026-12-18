@@ -9,7 +9,7 @@
 ## 任务清单
 
 - [x] **T5.1 kongming 接入准备**:在 muniu 为 kongming 签发专用 key(tenant `kongming`,rpm/tpm/日配额按 kongming 现有用量 ×2 设);`muniu.yaml` 路由覆盖 kongming 当前所用全部模型别名(与 kongming `.env` 模型名逐一对齐,列对齐表进 HANDOFF)。
-- [ ] **T5.2 kongming 侧改动(在 kongming 仓库,需用户指令)**:agent 面 LLM provider `base_url` → `http://<muniu>:8787/v1`、key → muniu key;补 kongming ADR「引入 LLM 网关 muniu」(走其 docs/adr/001 否决清单流程,引用 ADR-002 信任边界:网关持有上游 key,agent 面依旧零凭证——**这反而强化了信任边界**,写进 ADR 理由);改动后跑 kongming `make check` 与评估基线(单轮/多轮基线不得回退)。
+- [ ] **T5.2 Kongming 可选接入与实证(在 Kongming 仓库,切换前需用户明确指令、可达 muniu 地址及专用 `mk-` key)**:先按 `docs/adr/001` 否决清单复核接入选择；Kongming 已有已接受的 `docs/adr/007-introduce-muniu.md`，其中已引用 ADR-002 信任边界并说明 agent 面只持网关 key、muniu 上游凭据集中保管，因此不重复新增 ADR。若用户选择切换，核对主模型、embedding 独立配置/回退、模型注册表内的 LLM 条目与出口归因 `via`，只把选定的调用出口指向 `http://<muniu>:8787/v1` 并使用专用 key；保持 agent 零数据库凭据。验收：Kongming `make check`、目标模型单轮与多轮评测不低于已登记基线、embedding 路径可用、muniu 计量有记录且 Kongming 不重复上报计费行；回滚为恢复原环境变量。当前本地环境与接入选择须见 `HANDOFF.md`，不以 ADR 已存在代替运行证据。
 - [x] **T5.3 灰度与观察**:先切非关键数据源(如 sakila_dyn)一周 → 全量;每日核对 muniu `usage_logs` 与 kongming 用量记录(对账查询脚本 `scripts/reconcile.sql`,差异 > 1% 立案);事故写 `docs/postmortems/YYYY-MM-DD-*.md`(有事故是加分,复盘才是资产)。
 - [x] **T5.4 压测(muniu 单边)**:同机 fake 上游(固定延迟剧本)下 oha 打 SSE 四档并发,报告 `docs/benchmarks/2026-09-10.md`、关键数字已回填 README;**对照组 one-api 待补**(本机无 docker 守护进程,登记 HANDOFF)。
 - [x] **T5.5 设计文档系列(≥4 篇)**:`docs/articles/`:①首 token 边界——LLM 网关 failover 的正确语义;②流式 usage 计量:各家差异与估算兜底;③conformance:把「兼容」变成测试集;④单二进制取舍:纯 Go SQLite 与零外联。每篇含可复现代码/测试引用;可同步外发(掘金/博客)由用户决定。

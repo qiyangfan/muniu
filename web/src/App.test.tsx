@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   logoutSso: vi.fn(),
   federationInfo: vi.fn(),
   usage: vi.fn(),
+  quotas: vi.fn(),
   listKeys: vi.fn(),
   setToken: vi.fn(),
 }));
@@ -20,6 +21,7 @@ vi.mock("./lib/api", async () => {
       logoutSso: mocks.logoutSso,
       federationInfo: mocks.federationInfo,
       usage: mocks.usage,
+      quotas: mocks.quotas,
       listKeys: mocks.listKeys,
     },
     setToken: mocks.setToken,
@@ -151,6 +153,7 @@ describe("管理范围适配", () => {
     await screen.findByText("暂无用量数据");
     // Usage 页自身的"按供应商"维度不是导航;以审计页签为导航断言锚点。
     expect(screen.queryByRole("button", { name: /审计/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /套餐额度/ })).toBeNull();
     expect(screen.queryByText("总览内容")).toBeNull();
     expect(screen.getByText("租户")).toBeTruthy();
   });
@@ -166,6 +169,7 @@ describe("管理范围适配", () => {
     await screen.findByText("总览内容");
     // 桌面与底部导航各渲染一份,jsdom 不做 CSS 布局,按存在性断言。
     expect(screen.getAllByRole("button", { name: /供应商/ }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("button", { name: /套餐额度/ }).length).toBeGreaterThan(0);
     expect(screen.getByText("全局")).toBeTruthy();
   });
 });

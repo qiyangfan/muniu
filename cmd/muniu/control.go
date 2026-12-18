@@ -30,22 +30,23 @@ import (
 
 // controlWiring 控制面运行时装配输入。
 type controlWiring struct {
-	cfg        *config.Config
-	cfgPath    string
-	db         *sql.DB
-	logger     *slog.Logger
-	client     *control.Client
-	keys       control.KeySource
-	px         *proxy.Proxy
-	buildPool  func(config.Provider) (*keypool.Pool, adapter.Adapter, error)
-	pricingDir *metering.PricingDirectory
-	imageDir   *metering.ImagePriceDirectory
-	settlement string
-	fxMilli    int64
-	verifier   *auth.Verifier
-	quotas     *ratelimit.MemoryTenantQuotas
-	cache      *semantic.Cache
-	startedAt  time.Time
+	cfg             *config.Config
+	cfgPath         string
+	db              *sql.DB
+	logger          *slog.Logger
+	outboundClients *outboundClientRegistry
+	client          *control.Client
+	keys            control.KeySource
+	px              *proxy.Proxy
+	buildPool       func(config.Provider) (*keypool.Pool, adapter.Adapter, error)
+	pricingDir      *metering.PricingDirectory
+	imageDir        *metering.ImagePriceDirectory
+	settlement      string
+	fxMilli         int64
+	verifier        *auth.Verifier
+	quotas          *ratelimit.MemoryTenantQuotas
+	cache           *semantic.Cache
+	startedAt       time.Time
 }
 
 // newControlClient managed 下构造服务身份客户端与验签公钥源；standalone 返回 nil。
@@ -105,7 +106,7 @@ func newControlRuntime(ctx context.Context, w controlWiring) (*control.Runtime, 
 	}
 	targets := &commandTargets{
 		cache: w.cache, cfgPath: w.cfgPath, managed: w.cfg.ControlPlane.Managed(),
-		logger: w.logger, px: w.px, buildPool: w.buildPool,
+		logger: w.logger, px: w.px, buildPool: w.buildPool, outboundClients: w.outboundClients,
 	}
 	if !w.cfg.ControlPlane.Managed() {
 		return control.NewLocalRuntime(w.db, instanceID, targets, w.logger), nil
@@ -210,6 +211,8 @@ func (a *snapshotApplier) applyRuntime(p control.SnapshotPayload, prep *proxy.Pr
 	imageTables map[string]metering.ImagePrice, replaceImages bool,
 	quotas map[string]ratelimit.TenantQuota) {
 	a.wiring.px.CommitTopology(prep)
+	providers, _ := a.wiring.px.Topology()
+	a.wiring.outboundClients.syncTopology(providers)
 	if replacePricing {
 		a.wiring.pricingDir.Replace(pricingTables)
 	}
@@ -382,12 +385,13 @@ func (a *snapshotApplier) auditRow(in control.ApplyInput, pricing, images, tenan
 
 // commandTargets 本地/跨服务命令的可执行动作。
 type commandTargets struct {
-	cache     *semantic.Cache
-	cfgPath   string
-	managed   bool
-	logger    *slog.Logger
-	px        *proxy.Proxy
-	buildPool func(config.Provider) (*keypool.Pool, adapter.Adapter, error)
+	cache           *semantic.Cache
+	cfgPath         string
+	managed         bool
+	logger          *slog.Logger
+	px              *proxy.Proxy
+	buildPool       func(config.Provider) (*keypool.Pool, adapter.Adapter, error)
+	outboundClients *outboundClientRegistry
 }
 
 // PurgeCache 清理语义缓存；未启用时零动作成功。
@@ -407,7 +411,7 @@ func (t *commandTargets) ReloadTopology(ctx context.Context) error {
 	if t.managed {
 		return errors.New("managed 模式下拓扑由控制面快照管理")
 	}
-	return reloadTopology(t.cfgPath, t.logger, t.px, t.buildPool)
+	return reloadTopology(t.cfgPath, t.logger, t.px, t.buildPool, t.outboundClients)
 }
 
 // controlHealth 真实健康探针：DB 可达 + 资源水位，不伪造 ready。

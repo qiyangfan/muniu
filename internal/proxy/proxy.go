@@ -99,27 +99,28 @@ type Config struct {
 
 // Proxy 编排器：注册表、拓扑快照、三层超时与计量管道；拓扑快照含路由、池、适配器、能力目录，支持原子热替换。
 type Proxy struct {
-	registry      *adapter.Registry                // 启动装配容器，转发路径不再读，adapter 随拓扑快照
-	topo          atomic.Pointer[topologySnapshot] // 请求入口 Load 一次，全程同快照，换道视图一致
-	settlement    string
-	imagePricing  *metering.ImagePriceDirectory
-	pricing       *metering.PricingDirectory
-	timeouts      Timeouts
-	pipeline      *metering.Pipeline
-	tpm           ratelimit.TPMRecorder
-	cache         *semantic.Cache
-	tenantSw      func(context.Context, string) bool
-	strictGov     bool
-	plugins       *plugin.Registry
-	alerts        *alerting.Notifier
-	health        *health.Manager
-	randIntn      func(int) int
-	logger        *slog.Logger
-	oauthCfg      config.OAuthCfg                                                   // 实例 oauth 段(拓扑守门的 oauth 完整性判定基准)
-	quotaHeaders  func(provider, sourceKind, revision, keyID string, h http.Header) // 额度被动捕获观察者(装配注入)
-	client        *http.Client
-	affinity      *affinityTable      // 有状态粘性路由亲和表，进程内 TTL+LRU
-	cacheAffinity *cacheAffinityTable // 会话缓存亲和表(ADR-0020),独立生命周期
+	registry        *adapter.Registry                // 启动装配容器，转发路径不再读，adapter 随拓扑快照
+	topo            atomic.Pointer[topologySnapshot] // 请求入口 Load 一次，全程同快照，换道视图一致
+	settlement      string
+	imagePricing    *metering.ImagePriceDirectory
+	pricing         *metering.PricingDirectory
+	timeouts        Timeouts
+	pipeline        *metering.Pipeline
+	tpm             ratelimit.TPMRecorder
+	cache           *semantic.Cache
+	tenantSw        func(context.Context, string) bool
+	strictGov       bool
+	plugins         *plugin.Registry
+	alerts          *alerting.Notifier
+	health          *health.Manager
+	randIntn        func(int) int
+	laneAttemptHook func(string)
+	logger          *slog.Logger
+	oauthCfg        config.OAuthCfg                                                   // 实例 oauth 段(拓扑守门的 oauth 完整性判定基准)
+	quotaHeaders    func(provider, sourceKind, revision, keyID string, h http.Header) // 额度被动捕获观察者(装配注入)
+	client          *http.Client
+	affinity        *affinityTable      // 有状态粘性路由亲和表，进程内 TTL+LRU
+	cacheAffinity   *cacheAffinityTable // 会话缓存亲和表(ADR-0020),独立生命周期
 
 	tenantMu               sync.Mutex
 	tenantInflight         map[string]int

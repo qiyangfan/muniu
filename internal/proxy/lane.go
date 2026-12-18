@@ -50,6 +50,12 @@ func (p *Proxy) newLaneAttemptState() *laneAttemptState {
 	return st
 }
 
+func (p *Proxy) runLaneAttemptHook(provider string) {
+	if p.laneAttemptHook != nil {
+		p.laneAttemptHook(provider)
+	}
+}
+
 // laneBudgetExhausted 首 token 前阶段预算是否已用尽。
 func (p *Proxy) laneBudgetExhausted(st *laneAttemptState) bool {
 	if !st.deadline.IsZero() && !time.Now().Before(st.deadline) {
@@ -96,4 +102,20 @@ func runAttemptWithRelease(release func(), fn func() (bool, failover.ErrorClass)
 		defer release()
 	}
 	return fn()
+}
+
+func (p *Proxy) runLaneAttempt(
+	provider string,
+	pool *keypool.Pool,
+	key *keypool.Key,
+	m *meterState,
+	releaseTrial func(),
+	attempt func() (bool, failover.ErrorClass),
+) (bool, failover.ErrorClass) {
+	handled, class := runAttemptWithRelease(releaseTrial, attempt)
+	p.healthLaneOutcome(provider, class)
+	if pool != nil {
+		p.reportKeyOutcome(pool, key, class, handled, m)
+	}
+	return handled, class
 }

@@ -125,7 +125,7 @@ service_api:
 ## 7. 只读投影与管理面边界
 
 - `GET /service/v1/read-projection`(服务身份):返回 `service_id/version/etag/observed_at/sections`
-  信封，供锦官只读投影；`GET /service/v1/summary` 保留为兼容摘要。字段脱敏，不含凭据、
+  信封，供锦官只读投影；兼容摘要入口已退役。字段脱敏，不含凭据、
   token、连接串或服务域配置原值。
 - managed 下本地价目/租户/拓扑写入口 403;`SIGHUP` 拓扑重载被忽略。
 - key 签发仍在本地，但 managed 下必须先获得有效快照/last-known（否则 503

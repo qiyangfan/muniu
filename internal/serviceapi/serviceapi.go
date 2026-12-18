@@ -1,4 +1,4 @@
-// 服务只读 API：供锦官只读投影展示服务域配置与运行时摘要。
+// 服务只读 API：供锦官只读投影展示服务域配置与运行时状态。
 // 独立服务身份令牌、只读、不返回凭据；无写入口。
 package serviceapi
 
@@ -24,15 +24,15 @@ type TokenVerifier interface {
 	Verify(ctx context.Context, raw string) (string, error)
 }
 
-// Deps 只读摘要来源与身份校验。
+// Deps 只读投影数据来源与身份校验。
 type Deps struct {
-	Token    string        // 本地 pre-shared，仅接受回环来源
-	Verifier TokenVerifier // Keycloak 服务 token 校验；nil 即未启用
-	Summary  func(ctx context.Context) (map[string]any, error)
-	Logger   *slog.Logger
+	Token      string        // 本地 pre-shared，仅接受回环来源
+	Verifier   TokenVerifier // Keycloak 服务 token 校验；nil 即未启用
+	Projection func(ctx context.Context) (map[string]any, error)
+	Logger     *slog.Logger
 }
 
-var errNotConfigured = errors.New("serviceapi: summary 未配置")
+var errNotConfigured = errors.New("serviceapi: projection 未配置")
 
 // New 构造只读 API handler；token 与 Verifier 均空时调用方不应挂载。
 func New(d Deps) http.Handler {
@@ -40,7 +40,6 @@ func New(d Deps) http.Handler {
 		d.Logger = slog.Default()
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /service/v1/summary", d.summary)
 	mux.HandleFunc("GET /service/v1/read-projection", d.projection)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ok, reason := d.authorize(r); !ok {
@@ -86,19 +85,9 @@ func isLoopbackAddr(remote string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// summary 返回脱敏只读摘要。
-func (d Deps) summary(w http.ResponseWriter, r *http.Request) {
-	out, err := d.summaryPayload(r)
-	if err != nil {
-		d.writeError(w, err)
-		return
-	}
-	writeJSON(w, out)
-}
-
 // projection 返回锦官 X-01 service-read-projection v1 信封。
 func (d Deps) projection(w http.ResponseWriter, r *http.Request) {
-	sections, err := d.summaryPayload(r)
+	sections, err := d.projectionPayload(r)
 	if err != nil {
 		d.writeError(w, err)
 		return
@@ -109,12 +98,12 @@ func (d Deps) projection(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// summaryPayload 生成脱敏摘要；保留 observed_at 供 summary 与 projection 共用。
-func (d Deps) summaryPayload(r *http.Request) (map[string]any, error) {
-	if d.Summary == nil {
+// projectionPayload 生成脱敏 sections；时间信封由本层统一添加。
+func (d Deps) projectionPayload(r *http.Request) (map[string]any, error) {
+	if d.Projection == nil {
 		return nil, errNotConfigured
 	}
-	out, err := d.Summary(r.Context())
+	out, err := d.Projection(r.Context())
 	if err != nil {
 		d.Logger.Error("服务只读摘要生成失败", "error_detail", err.Error())
 		return nil, err

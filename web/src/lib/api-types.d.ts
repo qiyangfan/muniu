@@ -2288,51 +2288,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/service/v1/summary": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** 服务只读摘要（供锦官只读投影；Keycloak service:read 或回环 pre-shared，不含凭据） */
-        get: {
-            parameters: {
-                query?: never;
-                header: {
-                    Authorization: string;
-                };
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description 脱敏摘要 */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ServiceSummaryResponse"];
-                    };
-                };
-                /** @description 服务身份无效 */
-                401: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/service/v1/read-projection": {
         parameters: {
             query?: never;
@@ -3000,26 +2955,6 @@ export interface components {
             etag: string;
             observed_at: string;
             sections: {
-                [key: string]: unknown;
-            };
-        };
-        ServiceSummaryResponse: {
-            /** @enum {string} */
-            source: "muniu";
-            service_id: string;
-            /** @enum {string} */
-            mode: "standalone" | "managed";
-            version: string;
-            instance_id: string;
-            observed_at?: string;
-            stale: boolean;
-            runtime?: {
-                [key: string]: unknown;
-            };
-            domain: {
-                [key: string]: unknown;
-            };
-            control: {
                 [key: string]: unknown;
             };
         };
