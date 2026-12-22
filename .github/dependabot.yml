@@ -42,6 +42,10 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
+      # codeql-action 的 init/analyze/autobuild 须工作流内同版本运行,任何版本级都联合;
+      # 组按序首个匹配生效,置于通配组之前以接管全部 codeql 更新(含 major)
+      codeql-action:
+        patterns: ["github/codeql-action*"]
       actions-minor-patch:
         patterns: ["*"]
         update-types: ["minor", "patch"]
