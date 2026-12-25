@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"math"
 	"time"
+
+	"github.com/solvela/muniu/internal/obskit"
 )
 
 // PruneSeq 对账清除专用序号:恒大于一切事件序号,保证对账删行必生效。
@@ -125,4 +127,5 @@ func PruneKeyCooldowns(ctx context.Context, db *sql.DB, provider string, keep ma
 }
 
 // cooldownTime 与 balance 族同一时间纪律:RFC3339 UTC,秒级截断。
-func cooldownTime(t time.Time) string { return t.UTC().Truncate(time.Second).Format(time.RFC3339) }
+// cooldownTime 冷却时刻序列化(RFC3339 UTC 秒级截断);实现单源 obskit.RFC3339。
+func cooldownTime(t time.Time) string { return obskit.RFC3339(t) }

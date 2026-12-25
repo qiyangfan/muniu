@@ -594,14 +594,7 @@ func (e *MessagesStreamEncoder) feedText(out *[][]byte, text *string) {
 
 // feedToolCall 单个 tool_calls 增量：按内层 index 累积，首次出现才登记并从下一个块索引起块。
 func (e *MessagesStreamEncoder) feedToolCall(out *[][]byte, raw json.RawMessage) {
-	var tc struct {
-		Index    *int   `json:"index"`
-		ID       string `json:"id"`
-		Function struct {
-			Name      string `json:"name"`
-			Arguments string `json:"arguments"`
-		} `json:"function"`
-	}
+	var tc ToolCallDelta
 	_ = json.Unmarshal(raw, &tc)
 	idx := 0
 	if tc.Index != nil {

@@ -256,7 +256,7 @@ func listTenants(d Deps) http.HandlerFunc {
 			tenants []store.Tenant
 			err     error
 		)
-		if actor.Scope == "GLOBAL" {
+		if actor.IsGlobal() {
 			tenants, err = store.ListTenants(r.Context(), d.DB)
 		} else {
 			tenants, err = store.ListTenantsByIDs(r.Context(), d.DB, actor.TenantIDs)
@@ -344,7 +344,7 @@ func listKeys(d Deps) http.HandlerFunc {
 			keys []auth.KeyRecord
 			err  error
 		)
-		if actor.Scope == "GLOBAL" {
+		if actor.IsGlobal() {
 			keys, err = auth.ListKeys(r.Context(), d.DB)
 		} else {
 			keys, err = auth.ListKeysByTenants(r.Context(), d.DB, actor.TenantIDs)
@@ -647,7 +647,7 @@ func usage(d Deps) http.HandlerFunc {
 			pts []store.UsagePoint
 			err error
 		)
-		if actor.Scope == "GLOBAL" {
+		if actor.IsGlobal() {
 			pts, err = store.UsageAggregate(r.Context(), d.DB, store.UsageDim(groupBy), from, to,
 				tenantParam, q.Get("key_id"))
 		} else {
@@ -744,7 +744,7 @@ func Routes() []string {
 // 不存在与范围外统一 404,不披露范围外租户存在性。GLOBAL 不受约束(保持既有 400 语义)。
 func authorizeTenantName(d Deps, w http.ResponseWriter, r *http.Request, name string) bool {
 	actor := ActorFrom(r.Context())
-	if actor.Scope == "GLOBAL" {
+	if actor.IsGlobal() {
 		return true
 	}
 	id, err := store.TenantIDByName(r.Context(), d.DB, name)
@@ -769,7 +769,7 @@ func authorizeTenantName(d Deps, w http.ResponseWriter, r *http.Request, name st
 // 不存在与越界统一 404。GLOBAL 不做额外查询(零回归)。
 func authorizeKeyID(d Deps, w http.ResponseWriter, r *http.Request, id string) bool {
 	actor := ActorFrom(r.Context())
-	if actor.Scope == "GLOBAL" {
+	if actor.IsGlobal() {
 		return true
 	}
 	tenantID, err := store.APIKeyTenantByID(r.Context(), d.DB, id)
@@ -793,7 +793,7 @@ func authorizeKeyID(d Deps, w http.ResponseWriter, r *http.Request, id string) b
 // 必须都在绑定集内,任一越界整体拒绝且不写库。
 func authorizeKeyPrefix(d Deps, w http.ResponseWriter, r *http.Request, prefix string) bool {
 	actor := ActorFrom(r.Context())
-	if actor.Scope == "GLOBAL" {
+	if actor.IsGlobal() {
 		return true
 	}
 	tenants, err := store.ActiveAPIKeyTenantsByPrefix(r.Context(), d.DB, prefix)

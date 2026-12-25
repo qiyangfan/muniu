@@ -101,99 +101,21 @@ func (p *Proxy) imagePreflight(tw *trackWriter, r *http.Request, req *protocol.I
 	return cost, price.Currency, false
 }
 
-// runImageCandidates 候选循环：oauth 收窄、取 key、预算、尝试、按 Decide 动作分支。
-//
-//nolint:cyclop // 候选顺序状态机:跳过/取 key/预算/重试出口必须保持显式
+// runImageCandidates 候选循环入口:差异面收进 laneSpec,骨架见 runLaneCandidates。
 func (p *Proxy) runImageCandidates(tw *trackWriter, r *http.Request, topo *topologySnapshot,
 	req *protocol.ImageRequest, cands []config.Candidate, cost int64, currency string) {
-	fcs := make([]failover.Candidate, len(cands))
-	for i, c := range cands {
-		fcs[i] = failover.Candidate{Provider: c.Provider, Model: c.Model, Priority: c.Priority, Weight: c.Weight}
-	}
-	iter := failover.NewIterator(fcs, p.randIntn)
-	st := p.newLaneAttemptState()
-	var pending *failover.Candidate
-	for {
-		var cand failover.Candidate
-		if pending != nil {
-			cand, pending = *pending, nil
-		} else {
-			next, ok := iter.Next()
-			if !ok {
-				p.finishImageExhausted(tw, r, st)
-				return
-			}
-			cand = next
-		}
-		if topo.authModes[cand.Provider] == adapter.AuthOAuth {
-			st.oauthSkipped = true
-			p.logger.Warn("oauth 渠道不支持 images lane,跳过候选",
-				"request_id", loggingRequestID(r.Context()), "provider", cand.Provider)
-			continue
-		}
-		pool := topo.pools[cand.Provider]
-		key := pool.Pick(time.Now())
-		if key == nil {
-			st.pool.note(pool.Availability(time.Now()))
-			continue
-		}
-		if p.laneBudgetExhausted(st) {
-			p.finishLaneBudgetExhausted(tw, r, st)
-			return
-		}
-		releaseTrial, admitted := p.laneAdmitted(cand.Provider)
-		if !admitted {
-			continue
-		}
-		p.runLaneAttemptHook(cand.Provider)
-		st.attempts++
-		m := &meterState{start: time.Now(), status: "ok", deadline: st.deadline, upstreamKeyID: key.ID}
-		_, class := p.runLaneAttempt(cand.Provider, pool, key, m, releaseTrial, func() (bool, failover.ErrorClass) {
+	p.runLaneCandidates(tw, r, topo, toFailoverCandidates(cands), &laneSpec{
+		label:        "images lane",
+		allFailedMsg: "上游供应商暂时不可用,已尝试全部候选",
+		attempt: func(cand failover.Candidate, key *keypool.Key, m *meterState) (bool, failover.ErrorClass) {
 			return p.attemptImages(tw, r, topo, topo.adapters[cand.Provider], cand, key, req, m)
-		})
-		p.recordImages(r, req.Model, cand, m, cost, currency)
-		if stop, next := p.imageFailureExit(tw, r, class, m); stop {
-			return
-		} else if next {
-			if shouldRetrySameProviderKey(tw.committed, class, m) {
-				st.last = class
-				pending = &cand
-				continue
-			}
-			st.last = class
-		}
-	}
-}
-
-// imageFailureExit 非成功出口：next=true 换道继续，否则请求终结。
-func (p *Proxy) imageFailureExit(tw *trackWriter, r *http.Request, class failover.ErrorClass,
-	m *meterState) (stop, next bool) {
-	if class == "" || tw.committed {
-		return true, false
-	}
-	switch failover.Decide(class, false, false) {
-	case failover.ActionNextCandidate:
-		return false, true
-	case failover.ActionReturn:
-		p.writeError(tw, r, classToType(class), string(class), m.upstreamMsg)
-	}
-	return true, false
-}
-
-// finishImageExhausted 候选耗尽：oauth 唯一跳因时显式信封，池耗尽按 429/503 分级。
-func (p *Proxy) finishImageExhausted(tw *trackWriter, r *http.Request, st *laneAttemptState) {
-	if tw.committed {
-		return
-	}
-	if p.finishLanePoolExhausted(tw, r, st) {
-		return
-	}
-	if st.oauthSkipped && st.last == "" && !st.pool.skipped {
-		p.writeError(tw, r, protocol.TypeBadRequest, oauthLaneUnsupportedCode,
-			"该别名的候选均为 OAuth 订阅渠道,不支持 images lane,请为别名配置非 oauth 候选")
-		return
-	}
-	p.writeError(tw, r, classToType(st.last), "all_candidates_failed", "上游供应商暂时不可用,已尝试全部候选")
+		},
+		afterAttempt: func(cand failover.Candidate, m *meterState) *meterState {
+			p.recordImages(r, req.Model, cand, m, cost, currency)
+			return nil
+		},
+		onReturn: p.returnClassEnvelope,
+	})
 }
 
 // imageFail 统一失败出口：落分类并终结请求。

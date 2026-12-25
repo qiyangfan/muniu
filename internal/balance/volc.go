@@ -3,8 +3,6 @@ package balance
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -13,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/solvela/muniu/internal/obskit"
 )
 
 // volcBSS 火山引擎账务 OpenAPI(Signature V4,HMAC-SHA256 派生密钥链)。
@@ -69,7 +69,7 @@ func (q *volcBSSQuerier) signedRequest(ctx context.Context) (*http.Request, erro
 	query := url.Values{"Action": {volcBSSAction}, "Version": {volcBSSVersion}}
 	canonicalQuery := volcCanonicalQuery(query)
 	payloadHash := hexSha256("")
-	host := volcHostOf(q.addr())
+	host := obskit.HostOf(q.addr())
 	signedHeaders := "content-type;host;x-content-sha256;x-date"
 	canonicalHeaders := "content-type:application/json\n" +
 		"host:" + host + "\n" +
@@ -107,31 +107,18 @@ func volcScope(xDate string) string {
 // volcCanonicalQuery V4 canonical query:string 键字典序,RFC3986 编码(空格 %20),
 // 不用 QueryEscape 的 + 空格形态。
 func volcCanonicalQuery(query url.Values) string {
-	keys := sortKeys2(query)
-	encoded := make([]string, 0, len(keys))
-	for _, k := range keys {
+	encoded := make([]string, 0, len(query))
+	for _, k := range obskit.SortKeys(query) {
 		encoded = append(encoded, aliyunEncode(k)+"="+aliyunEncode(query.Get(k)))
 	}
 	return strings.Join(encoded, "&")
-}
-
-// volcHostOf 从端点 URL 取出签名用的 host(去 scheme 与 path)。
-func volcHostOf(base string) string {
-	host := strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://")
-	if i := strings.IndexByte(host, '/'); i >= 0 {
-		host = host[:i]
-	}
-	return host
 }
 
 // volcSigningKey V4 派生密钥链:日期 → region → service → "request"。
 // 终止符为 "request":按官方 volc-sdk-golang base/sign.go signingKeyV4 对拍修正,
 // 旧实现的 "volcengine" 与测试链同源自洽、单测测不出,2026-10-30 真机 SignatureDoesNotMatch 实证后修正。
 func volcSigningKey(secret, date string) []byte {
-	key := hmacSHA256([]byte(secret), date)
-	key = hmacSHA256(key, volcRegion)
-	key = hmacSHA256(key, volcService)
-	return hmacSHA256(key, "request")
+	return obskit.SigningKey(secret, date, volcRegion, volcService)
 }
 
 // volcExecute 发请求并解析响应。
@@ -262,26 +249,9 @@ func volcClassOf(code string) Class {
 }
 
 func hexSha256(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
+	return obskit.HexSha256(s)
 }
 
 func hmacSHA256(key []byte, msg string) []byte {
-	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte(msg))
-	return mac.Sum(nil)
-}
-
-// sortKeys2 url.Values 键稳定排序(V4 canonical query 要求字典序)。
-func sortKeys2(v url.Values) []string {
-	keys := make([]string, 0, len(v))
-	for k := range v {
-		keys = append(keys, k)
-	}
-	for i := 1; i < len(keys); i++ { // 插入排序:键数恒为 2,免引 sort 缩小依赖面
-		for j := i; j > 0 && keys[j] < keys[j-1]; j-- {
-			keys[j], keys[j-1] = keys[j-1], keys[j]
-		}
-	}
-	return keys
+	return obskit.HMACSHA256(key, msg)
 }

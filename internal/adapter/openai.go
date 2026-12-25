@@ -72,7 +72,8 @@ type openAIUsage struct {
 }
 
 // NormalizeUsage 将 OpenAI usage 转为统一形态；缺失字段按 0 处理。
-// cached/reasoning 嵌套 details 优先，缺省回落平铺方言键(与 extractCacheRead 的双摆位口径一致)。
+// cached/reasoning 嵌套 details 优先，缺省回落平铺方言键(与 extractCacheRead 的双摆位口径
+// 一致；方言键表单源 protocol.CacheReadKeys，与写侧 deepseek quirk 同源)。
 func (o *OpenAI) NormalizeUsage(raw json.RawMessage) (protocol.Usage, error) {
 	var raw_ openAIUsage
 	if err := json.Unmarshal(raw, &raw_); err != nil {
@@ -157,7 +158,7 @@ func (o *OpenAI) StreamEvent(data []byte) ([]byte, EventMeta, error) {
 	if trimmed == "[DONE]" {
 		return data, EventMeta{IsDone: true}, nil
 	}
-	if trimmed == "" || strings.HasPrefix(trimmed, ":") {
+	if protocol.IsSSEHeartbeat(data) {
 		// 空 data 或纯注释事件是 SSE 心跳，对客户端不可见也不报错；若按解析失败处理，
 		// 合法心跳会被误判为上游断流，长流在心跳点被随机切断
 		return nil, EventMeta{}, nil

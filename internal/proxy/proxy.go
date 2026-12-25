@@ -151,7 +151,7 @@ func New(cfg Config) *Proxy {
 	}
 	settlement := cfg.Settlement
 	if settlement == "" {
-		settlement = "CNY"
+		settlement = metering.DefaultSettlement
 	}
 	p := &Proxy{
 		settlement:             settlement,
@@ -960,15 +960,7 @@ func (p *Proxy) finishPoolExhausted(tw *trackWriter, r *http.Request, st *chatLo
 	if !st.pool.skipped || st.last != "" || st.circuitSkipped || st.oauthSkipped || st.bridgeSkipped {
 		return false
 	}
-	setPoolRetryAfter(tw, st.pool.earliest)
-	if st.pool.allRate {
-		p.writeError(tw, r, protocol.TypeRateLimited, "keypool_rate_limited",
-			"该别名的 key 均在限频/欠费冷却中,请按 Retry-After 稍后重试")
-		return true
-	}
-	p.writeError(tw, r, protocol.TypeUnavailable, "keypool_exhausted",
-		"该别名的 key 均不可用(冷却或禁用),请稍后重试")
-	return true
+	return p.writePoolExhausted(tw, r, st.pool.earliest, st.pool.allRate)
 }
 
 // finishChatSuccess 成功出口：健康回填、直通亲和回写、会话缓存亲和写侧与缓存入库。

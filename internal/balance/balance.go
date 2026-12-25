@@ -7,7 +7,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"sort"
+
+	"github.com/solvela/muniu/internal/obskit"
 )
 
 // kind 值域单一事实点:config 校验、example yaml 与文档共同引用本清单。
@@ -112,36 +113,14 @@ func ForWithClient(kind string, cfg SourceConfig, cl *http.Client) (Querier, err
 
 // origin 从 base_url 提取 scheme://host:port。余额端点与推理端点的路径习惯不一致
 // (deepseek /user/balance 不带 /v1、moonshot 带 /v1),按各家官方文档取固定路径,
-// 只继承 base_url 的协议与主机,拼接版本段会在部分家产出 //v1/v1 形态。
+// 只继承 base_url 的协议与主机,拼接版本段会在部分家产出 //v1/v1 形态;
+// 提取逻辑单源 obskit.Origin。
 func origin(baseURL string) string {
 	// base_url 已过 config 校验(合法 http(s) URL),此处只做容错截取。
-	for i := 0; i < len(baseURL); i++ {
-		if baseURL[i] == '/' && i > 0 && baseURL[i-1] == '/' { // 跳过 "://" 的第二个斜杠
-			rest := baseURL[i+1:]
-			if j := indexSlash(rest); j >= 0 {
-				return baseURL[:i+1+j]
-			}
-			return baseURL
-		}
-	}
-	return baseURL
+	return obskit.Origin(baseURL)
 }
 
-func indexSlash(s string) int {
-	for i := 0; i < len(s); i++ {
-		if s[i] == '/' {
-			return i
-		}
-	}
-	return -1
-}
-
-// sortKeys map 键稳定排序,签名参数序列化共用。
+// sortKeys map 键稳定排序,签名参数序列化共用;实现单源 obskit。
 func sortKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
+	return obskit.SortStringKeys(m)
 }

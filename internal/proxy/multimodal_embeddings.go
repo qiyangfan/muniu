@@ -108,108 +108,35 @@ func multimodalPreparer(
 	return ad, ad.(adapter.MultimodalEmbeddingPreparer)
 }
 
-// runMultimodalCandidates 候选循环：oauth 收窄、取 key、预算、尝试、按 Decide 动作分支。
-//
-//nolint:cyclop // 候选顺序状态机:跳过/取 key/预算/重试出口必须保持显式
+// runMultimodalCandidates 候选循环入口:差异面收进 laneSpec,骨架见 runLaneCandidates。
+// 多模态特有:preparer 按候选各自解析;最后上游响应记入 lastUpstream,候选耗尽时原样透传。
 func (p *Proxy) runMultimodalCandidates(tw *trackWriter, r *http.Request, topo *topologySnapshot,
 	req *protocol.MultimodalEmbeddingRequest, fcs []failover.Candidate) {
-	iter := failover.NewIterator(fcs, p.randIntn)
-	st := p.newLaneAttemptState()
-	var lastUpstream *meterState
-	var pending *failover.Candidate
-	for {
-		var cand failover.Candidate
-		if pending != nil {
-			cand, pending = *pending, nil
-		} else {
-			next, ok := iter.Next()
-			if !ok {
-				p.finishMultimodalExhausted(tw, r, st, lastUpstream)
-				return
-			}
-			cand = next
-		}
-		if topo.authModes[cand.Provider] == adapter.AuthOAuth {
-			st.oauthSkipped = true
-			p.logger.Warn("oauth 渠道不支持多模态 embeddings lane,跳过候选",
-				"request_id", loggingRequestID(r.Context()), "provider", cand.Provider)
-			continue
-		}
-		pool := topo.pools[cand.Provider]
-		key := pool.Pick(time.Now())
-		if key == nil {
-			st.pool.note(pool.Availability(time.Now()))
-			continue
-		}
-		if p.laneBudgetExhausted(st) {
-			p.finishLaneBudgetExhausted(tw, r, st)
-			return
-		}
-		releaseTrial, admitted := p.laneAdmitted(cand.Provider)
-		if !admitted {
-			continue
-		}
-		p.runLaneAttemptHook(cand.Provider)
-		st.attempts++
-		m := &meterState{start: time.Now(), status: "ok", deadline: st.deadline, upstreamKeyID: key.ID}
-		ad, prep := multimodalPreparer(topo, cand.Provider)
-		_, class := p.runLaneAttempt(cand.Provider, pool, key, m, releaseTrial, func() (bool, failover.ErrorClass) {
+	p.runLaneCandidates(tw, r, topo, fcs, &laneSpec{
+		label:        "多模态 embeddings lane",
+		allFailedMsg: "上游供应商暂时不可用,已尝试全部支持的候选",
+		attempt: func(cand failover.Candidate, key *keypool.Key, m *meterState) (bool, failover.ErrorClass) {
+			ad, prep := multimodalPreparer(topo, cand.Provider)
 			return p.attemptMultimodalEmbeddings(tw, r, topo, ad, prep, cand, key, req, m)
-		})
-		if m.upstreamStatus != 0 {
-			lastUpstream = m
-		}
-		if stop, next := p.multimodalFailureExit(tw, r, class, m); stop {
-			return
-		} else if next {
-			if shouldRetrySameProviderKey(tw.committed, class, m) {
-				st.last = class
-				pending = &cand
-				continue
+		},
+		afterAttempt: func(cand failover.Candidate, m *meterState) *meterState {
+			if m.upstreamStatus != 0 {
+				return m
 			}
-			st.last = class
-		}
-	}
+			return nil
+		},
+		onReturn: p.returnMultimodalEnvelope,
+	})
 }
 
-// multimodalFailureExit 非成功出口：next=true 换道继续，否则请求终结。
-func (p *Proxy) multimodalFailureExit(tw *trackWriter, r *http.Request, class failover.ErrorClass,
-	m *meterState) (stop, next bool) {
-	if class == "" || tw.committed {
-		return true, false
-	}
-	switch failover.Decide(class, false, false) {
-	case failover.ActionNextCandidate:
-		return false, true
-	case failover.ActionReturn:
-		if m.upstreamStatus != 0 {
-			writeUpstreamResponse(tw, m.upstreamStatus, m.upstreamHeaders, m.upstreamBody)
-			return true, false
-		}
-		p.writeError(tw, r, classToType(class), string(class), m.upstreamMsg)
-	}
-	return true, false
-}
-
-// finishMultimodalExhausted 候选耗尽：最后上游响应优先原样透传，其次池耗尽分级与 oauth 唯一跳因。
-func (p *Proxy) finishMultimodalExhausted(tw *trackWriter, r *http.Request, st *laneAttemptState,
-	lastUpstream *meterState) {
-	if tw.committed {
+// returnMultimodalEnvelope multimodal 的 ActionReturn 信封:有真实上游响应时原样透传,
+// 否则按错误分级回写。
+func (p *Proxy) returnMultimodalEnvelope(tw *trackWriter, r *http.Request, class failover.ErrorClass, m *meterState) {
+	if m.upstreamStatus != 0 {
+		writeUpstreamResponse(tw, m.upstreamStatus, m.upstreamHeaders, m.upstreamBody)
 		return
 	}
-	if lastUpstream != nil {
-		writeUpstreamResponse(tw, lastUpstream.upstreamStatus, lastUpstream.upstreamHeaders, lastUpstream.upstreamBody)
-		return
-	}
-	if p.finishLanePoolExhausted(tw, r, st) {
-		return
-	}
-	if st.oauthSkipped && st.last == "" && !st.pool.skipped {
-		p.writeError(tw, r, protocol.TypeBadRequest, oauthLaneUnsupportedCode,
-			"该别名的候选均为 OAuth 订阅渠道,不支持多模态 embeddings lane,请为别名配置非 oauth 候选")
-		return
-	}
-	p.writeError(tw, r, classToType(st.last), "all_candidates_failed", "上游供应商暂时不可用,已尝试全部支持的候选")
+	p.writeError(tw, r, classToType(class), string(class), m.upstreamMsg)
 }
 
 func (p *Proxy) attemptMultimodalEmbeddings(

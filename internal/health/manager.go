@@ -7,10 +7,12 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/solvela/muniu/internal/obskit"
 )
 
-// rfc3339 状态快照时刻序列化(秒级 UTC)。
-func rfc3339(t time.Time) string { return t.UTC().Truncate(time.Second).Format(time.RFC3339) }
+// rfc3339 状态快照时刻序列化(秒级 UTC);实现单源 obskit.RFC3339。
+func rfc3339(t time.Time) string { return obskit.RFC3339(t) }
 
 // ratioText 毫单位比率人类文案(667 → "66.7%")。
 func ratioText(milli int64) string { return fmt.Sprintf("%.1f%%", float64(milli)/10) }
@@ -128,24 +130,15 @@ func managerDefaults(opts Options) Options {
 }
 
 func positiveDur(v, def time.Duration) time.Duration {
-	if v <= 0 {
-		return def
-	}
-	return v
+	return obskit.DefaultDur(v, def)
 }
 
 func positiveInt(v, def int) int {
-	if v <= 0 {
-		return def
-	}
-	return v
+	return obskit.DefaultInt(v, def)
 }
 
 func positiveInt64(v, def int64) int64 {
-	if v <= 0 {
-		return def
-	}
-	return v
+	return obskit.DefaultInt64(v, def)
 }
 
 // Start 启动探针循环(启动即首轮,不等首个间隔)。

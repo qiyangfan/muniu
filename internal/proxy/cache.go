@@ -277,7 +277,7 @@ func (p *Proxy) recordCacheHit(r *http.Request, req *protocol.ChatRequest,
 		RequestID: loggingRequestID(r.Context()), TenantID: tenantID, APIKeyID: apiKeyID,
 		Provider: "semantic-cache", ModelAlias: req.Model, UpstreamModel: "semantic-cache",
 		Stream: req.Stream, Status: "ok",
-		Usage: usageOf(res), Currency: "CNY", TotalMs: time.Since(hitStart).Milliseconds(),
+		Usage: usageOf(res), Currency: metering.DefaultSettlement, TotalMs: time.Since(hitStart).Milliseconds(),
 	}))
 	// 命中行同入 token 流向序列，口径同落账行：cached 恒 0，provider=semantic-cache
 	observeTokens("semantic-cache", req.Model, usageOf(res))

@@ -609,13 +609,7 @@ func geminiDeltaParts(d *Delta) []map[string]any {
 
 // accumulateToolCall 按内层 index 累积工具名与参数串；Gemini 无增量形态，收束时才成帧。
 func (e *GeminiStreamEncoder) accumulateToolCall(raw json.RawMessage) {
-	var tc struct {
-		Index    *int `json:"index"`
-		Function struct {
-			Name      string `json:"name"`
-			Arguments string `json:"arguments"`
-		} `json:"function"`
-	}
+	var tc ToolCallDelta
 	_ = json.Unmarshal(raw, &tc)
 	idx := 0
 	if tc.Index != nil {

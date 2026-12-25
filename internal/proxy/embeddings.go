@@ -83,106 +83,22 @@ func (p *Proxy) embeddingPluginHook(tw *trackWriter, r *http.Request, topo *topo
 	return req, cands, failed
 }
 
-// runEmbeddingCandidates 候选循环：oauth 收窄、取 key、预算、尝试、按 Decide 动作分支。
-//
-//nolint:cyclop,funlen // 候选顺序状态机:跳过/取 key/预算/重试出口必须保持显式
+// runEmbeddingCandidates 候选循环入口:差异面收进 laneSpec,骨架见 runLaneCandidates。
 func (p *Proxy) runEmbeddingCandidates(tw *trackWriter, r *http.Request, topo *topologySnapshot,
 	req *protocol.EmbeddingRequest, cands []config.Candidate) {
-	fcs := make([]failover.Candidate, len(cands))
-	for i, c := range cands {
-		fcs[i] = failover.Candidate{Provider: c.Provider, Model: c.Model, Priority: c.Priority, Weight: c.Weight}
-	}
-	iter := failover.NewIterator(fcs, p.randIntn)
-	st := p.newLaneAttemptState()
-	var pending *failover.Candidate
-	for {
-		var cand failover.Candidate
-		if pending != nil {
-			cand, pending = *pending, nil
-		} else {
-			next, ok := iter.Next()
-			if !ok {
-				p.finishEmbeddingExhausted(tw, r, st)
-				return
-			}
-			cand = next
-		}
-		if topo.authModes[cand.Provider] == adapter.AuthOAuth {
-			st.oauthSkipped = true
-			p.logger.Warn("oauth 渠道不支持 embeddings lane,跳过候选",
-				"request_id", loggingRequestID(r.Context()), "provider", cand.Provider)
-			continue
-		}
-		pool := topo.pools[cand.Provider]
-		key := pool.Pick(time.Now())
-		if key == nil {
-			st.pool.note(pool.Availability(time.Now()))
-			p.logger.Warn("provider key 池不可用,跳过候选",
-				"request_id", loggingRequestID(r.Context()), "provider", cand.Provider)
-			continue
-		}
-		if p.laneBudgetExhausted(st) {
-			p.finishLaneBudgetExhausted(tw, r, st)
-			return
-		}
-		releaseTrial, admitted := p.laneAdmitted(cand.Provider)
-		if !admitted {
-			continue
-		}
-		p.runLaneAttemptHook(cand.Provider)
-		st.attempts++
-		m := &meterState{start: time.Now(), status: "ok", deadline: st.deadline, upstreamKeyID: key.ID}
-		_, class := p.runLaneAttempt(cand.Provider, pool, key, m, releaseTrial, func() (bool, failover.ErrorClass) {
+	p.runLaneCandidates(tw, r, topo, toFailoverCandidates(cands), &laneSpec{
+		label:         "embeddings lane",
+		allFailedMsg:  "上游供应商暂时不可用,已尝试全部候选",
+		lastErrDetail: true,
+		attempt: func(cand failover.Candidate, key *keypool.Key, m *meterState) (bool, failover.ErrorClass) {
 			return p.attemptEmbeddings(tw, r, topo, cand, key, req, m)
-		})
-		p.record(r, req.Model, cand.Model, cand, string(req.Input), m)
-		if stop, next := p.embeddingFailureExit(tw, r, class, m); stop {
-			return
-		} else if next {
-			if shouldRetrySameProviderKey(tw.committed, class, m) {
-				st.last = class
-				pending = &cand
-				continue
-			}
-			st.last = class
-		}
-	}
-}
-
-// embeddingFailureExit 非成功出口：next=true 换道继续，否则请求终结。
-func (p *Proxy) embeddingFailureExit(tw *trackWriter, r *http.Request, class failover.ErrorClass,
-	m *meterState) (stop, next bool) {
-	if class == "" {
-		return true, false
-	}
-	// attempt 已对客户端产出早退信封：请求终结，绝不换道重写
-	if tw.committed {
-		return true, false
-	}
-	switch failover.Decide(class, false, false) {
-	case failover.ActionNextCandidate:
-		return false, true
-	case failover.ActionReturn:
-		p.writeError(tw, r, classToType(class), string(class), m.upstreamMsg)
-	}
-	return true, false
-}
-
-// finishEmbeddingExhausted 候选耗尽：oauth 唯一跳因时显式信封，池耗尽按 429/503 分级。
-func (p *Proxy) finishEmbeddingExhausted(tw *trackWriter, r *http.Request, st *laneAttemptState) {
-	if tw.committed {
-		return
-	}
-	if p.finishLanePoolExhausted(tw, r, st) {
-		return
-	}
-	if st.oauthSkipped && st.last == "" && !st.pool.skipped {
-		p.writeError(tw, r, protocol.TypeBadRequest, oauthLaneUnsupportedCode,
-			"该别名的候选均为 OAuth 订阅渠道,不支持 embeddings lane,请为别名配置非 oauth 候选")
-		return
-	}
-	p.writeError(tw, r, classToType(st.last), "all_candidates_failed",
-		"上游供应商暂时不可用,已尝试全部候选(最后错误: "+string(st.last)+")")
+		},
+		afterAttempt: func(cand failover.Candidate, m *meterState) *meterState {
+			p.record(r, req.Model, cand.Model, cand, string(req.Input), m)
+			return nil
+		},
+		onReturn: p.returnClassEnvelope,
+	})
 }
 
 // attemptEmbeddings 单候选非流式透传：2xx 整包回写并计量 usage；非 2xx 只归类不写信封，交耗尽路径输出。

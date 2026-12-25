@@ -34,7 +34,7 @@ func supportedAdapters(types []string) map[string]bool {
 var (
 	logLevels     = map[string]bool{"debug": true, "info": true, "warn": true, "error": true}
 	logForms      = map[string]bool{"json": true, "text": true}
-	legalCurrency = map[string]bool{"CNY": true, "USD": true}
+	legalCurrency = map[string]bool{"CNY": true, "USD": true} // 取值域单源 metering.ValidCurrency，此处仅静态枚举供遍历
 )
 
 // envNamePattern 凭证环境变量引用名形态(与 keys[].env 同纪律:存名不存值)。
@@ -672,7 +672,7 @@ func (c *Config) validatePricing(add problemAdder) {
 	// 本位币 settlement 为 credit 锚定点；异币种价目必须配置汇率，禁止静默混币种
 	settlement := strings.ToUpper(c.Metering.Settlement)
 	if settlement == "" {
-		settlement = "CNY"
+		settlement = metering.DefaultSettlement
 	}
 	if !metering.ValidSettlement(settlement) {
 		add("metering.settlement 非法 %q(允许 CNY|USD)", c.Metering.Settlement)

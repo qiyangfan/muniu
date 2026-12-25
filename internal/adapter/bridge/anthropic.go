@@ -86,23 +86,11 @@ type msgAcc struct {
 	Blocks []aBlock
 }
 
-// bridgeEnvMsg 是 canonical Raw 信封中的单条消息；Message 结构不携带
-// tool_calls/tool_call_id，与 gemini 适配器一致。
-type bridgeEnvMsg struct {
-	Role       string           `json:"role"`
-	Content    json.RawMessage  `json:"content"`
-	ToolCalls  []bridgeToolCall `json:"tool_calls"`
-	ToolCallID string           `json:"tool_call_id"`
-}
+// bridgeEnvMsg/bridgeToolCall 已下沉 protocol.EnvMessage/EnvToolCall(dto.go);
+// 本包保留别名以缩小改动面。
+type bridgeEnvMsg = protocol.EnvMessage
 
-// bridgeToolCall 是 assistant 消息内单个工具调用的形态。
-type bridgeToolCall struct {
-	ID       string `json:"id"`
-	Function struct {
-		Name      string `json:"name"`
-		Arguments string `json:"arguments"`
-	} `json:"function"`
-}
+type bridgeToolCall = protocol.EnvToolCall
 
 // msgCollector 消息累积器：同角色相邻消息块级合并，role=tool 先入待并缓冲。
 type msgCollector struct {
@@ -270,15 +258,8 @@ func wireMessages(msgs []msgAcc) []wireMsg {
 	return wireMsgs
 }
 
-// oaiBridgeTool 是 canonical tools 数组元素形态。
-type oaiBridgeTool struct {
-	Type     string `json:"type"`
-	Function struct {
-		Name        string          `json:"name"`
-		Description string          `json:"description"`
-		Parameters  json.RawMessage `json:"parameters"`
-	} `json:"function"`
-}
+// oaiBridgeTool 已下沉 protocol.FunctionTool(dto.go);本包保留别名以缩小改动面。
+type oaiBridgeTool = protocol.FunctionTool
 
 // aTool 是 Anthropic 工具定义。
 type aTool struct {
@@ -488,10 +469,9 @@ func toolUseStartEvent(ev *anthropicEvent) ([]byte, adapter.EventMeta, error) {
 		adapter.EventMeta{HasContent: true})
 }
 
-// isBlankSSE 空 data 或纯注释(冒号开头)事件判定。
+// isBlankSSE 空 data 或纯注释(冒号开头)事件判定;实现单源 protocol.IsSSEHeartbeat。
 func isBlankSSE(data []byte) bool {
-	trimmed := strings.TrimSpace(string(data))
-	return trimmed == "" || strings.HasPrefix(trimmed, ":")
+	return protocol.IsSSEHeartbeat(data)
 }
 
 // streamChunk 固定 meta 的 chunk 组合，空 payload 归一为零字节。
@@ -605,23 +585,13 @@ func (a *Anthropic) RewriteResponse(body []byte) ([]byte, json.RawMessage, error
 	return outBytes, usageBytes, nil
 }
 
-// chatToolCall 是 chat 响应内 tool_calls 元素的固定形态（非流式完整对象）。
-type chatToolCall struct {
-	Index    int    `json:"index"`
-	ID       string `json:"id"`
-	Type     string `json:"type"`
-	Function struct {
-		Name      string `json:"name"`
-		Arguments string `json:"arguments"`
-	} `json:"function"`
-}
+// chatToolCall/newChatToolCall 已下沉 protocol.ChatToolCall/NewChatToolCall(dto.go);
+// 本包保留别名以缩小改动面。
+type chatToolCall = protocol.ChatToolCall
 
 // newChatToolCall 构造 type=function 的完整工具调用对象。
 func newChatToolCall(index int, id, name, arguments string) chatToolCall {
-	tc := chatToolCall{Index: index, ID: id, Type: "function"}
-	tc.Function.Name = name
-	tc.Function.Arguments = arguments
-	return tc
+	return protocol.NewChatToolCall(index, id, name, arguments)
 }
 
 // anthropicChatUsage Anthropic usage → chat usage；统一形态缓存字段与 OpenAI details 形态并存，

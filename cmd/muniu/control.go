@@ -93,11 +93,6 @@ func defaultInstanceID() string {
 	return fmt.Sprintf("%s-%d", host, os.Getpid())
 }
 
-// buildControlRuntime 由装配输入构造控制运行时。
-func buildControlRuntime(ctx context.Context, w controlWiring) (*control.Runtime, error) {
-	return newControlRuntime(ctx, w)
-}
-
 // newControlRuntime 构造控制面运行时；standalone 只装配本地命令执行器。
 func newControlRuntime(ctx context.Context, w controlWiring) (*control.Runtime, error) {
 	instanceID := w.cfg.ControlPlane.InstanceID

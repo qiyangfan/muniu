@@ -123,7 +123,7 @@ const CostOverflowClass = "cost_overflow"
 // 成本按实际 token 计并如实记 error_class。
 func NewRow(p RowParams) UsageRow {
 	var cost int64
-	currency := "CNY"
+	currency := DefaultSettlement // 缺省本位币,行级币种缺省与装配层同一取值源
 	if p.Currency != "" {
 		currency = p.Currency
 	}

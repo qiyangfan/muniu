@@ -173,9 +173,8 @@ func extractCacheRead(raw json.RawMessage) int64 {
 	if u, ok := probe["usage"].(map[string]any); ok {
 		depths = append(depths, u)
 	}
-	known := []string{"cached_tokens", "prompt_cache_hit_tokens", "cache_read_input_tokens"}
 	for _, layer := range depths {
-		for _, key := range known {
+		for _, key := range protocol.CacheReadKeys {
 			if v, ok := layer[key].(float64); ok && v > 0 {
 				return int64(v)
 			}

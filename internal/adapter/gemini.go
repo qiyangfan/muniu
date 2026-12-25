@@ -57,20 +57,8 @@ type geminiWireContent struct {
 	Parts []map[string]any `json:"parts"`
 }
 
-// geminiEnvMsg 是 buildRequest 从 canonical Raw 读取的单条消息：Message 结构不携带
-// tool_calls/tool_call_id，与 anthropic 桥接一致。
-type geminiEnvMsg struct {
-	Role      string          `json:"role"`
-	Content   json.RawMessage `json:"content"`
-	ToolCalls []struct {
-		ID       string `json:"id"`
-		Function struct {
-			Name      string `json:"name"`
-			Arguments string `json:"arguments"`
-		} `json:"function"`
-	} `json:"tool_calls"`
-	ToolCallID string `json:"tool_call_id"`
-}
+// geminiEnvMsg 已下沉 protocol.EnvMessage(dto.go);本包保留别名以缩小改动面。
+type geminiEnvMsg = protocol.EnvMessage
 
 type geminiEnv struct {
 	Messages []geminiEnvMsg `json:"messages"`
@@ -233,15 +221,8 @@ func (g *Gemini) buildSampling(out *geminiWire, in *protocol.ChatRequest, fields
 	}
 }
 
-// oaiFunctionTool 是 canonical tools 数组的元素形态。
-type oaiFunctionTool struct {
-	Type     string `json:"type"`
-	Function struct {
-		Name        string          `json:"name"`
-		Description string          `json:"description"`
-		Parameters  json.RawMessage `json:"parameters"`
-	} `json:"function"`
-}
+// oaiFunctionTool 已下沉 protocol.FunctionTool(dto.go);本包保留别名以缩小改动面。
+type oaiFunctionTool = protocol.FunctionTool
 
 // buildTools canonical tools → functionDeclarations 包裹；非 function 或缺名的条目静默跳过。
 func (g *Gemini) buildTools(raw json.RawMessage) ([]map[string]any, error) {
@@ -551,7 +532,7 @@ type geminiStreamFrame struct {
 // 逐对象裸拼接会产出非法 SSE data 行。
 func (g *Gemini) streamEvent(data []byte, toolIdx *int, callSeq map[string]int) ([]byte, EventMeta, error) {
 	trimmed := strings.TrimSpace(string(data))
-	if trimmed == "" || strings.HasPrefix(trimmed, ":") {
+	if protocol.IsSSEHeartbeat(data) {
 		return nil, EventMeta{}, nil // 心跳/注释帧，不可见
 	}
 	if trimmed == "[DONE]" {
@@ -704,23 +685,13 @@ type geminiResponse struct {
 	ModelVersion  string               `json:"modelVersion"`
 }
 
-// chatToolCall 是 chat 响应内 tool_calls 元素的固定形态（非流式完整对象）。
-type chatToolCall struct {
-	Index    int    `json:"index"`
-	ID       string `json:"id"`
-	Type     string `json:"type"`
-	Function struct {
-		Name      string `json:"name"`
-		Arguments string `json:"arguments"`
-	} `json:"function"`
-}
+// chatToolCall/newChatToolCall 已下沉 protocol.ChatToolCall/NewChatToolCall(dto.go);
+// 本包保留别名以缩小改动面。
+type chatToolCall = protocol.ChatToolCall
 
 // newChatToolCall 构造 type=function 的完整工具调用对象。
 func newChatToolCall(index int, id, name, arguments string) chatToolCall {
-	tc := chatToolCall{Index: index, ID: id, Type: "function"}
-	tc.Function.Name = name
-	tc.Function.Arguments = arguments
-	return tc
+	return protocol.NewChatToolCall(index, id, name, arguments)
 }
 
 // geminiResponsePart 是响应 candidates[].content.parts[] 的元素形态。
