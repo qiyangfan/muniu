@@ -36,18 +36,9 @@ func NewAnthropic(baseURL string, opts adapter.Options) *Anthropic {
 	return &Anthropic{baseURL: strings.TrimRight(baseURL, "/"), auth: opts.Auth}
 }
 
-// applyAuth 三态鉴权头:oauth 走 Bearer + 官方 beta 头(订阅账号凭据形态),bearer 走
-// 国内分支文档口径,缺省走协议标准 x-api-key。翻译与直通两条出站路径共用同一分支。
+// applyAuth 三态鉴权头,委托 adapter.AnthropicAuthHeaders 单源(翻译与直通两条出站路径共用)。
 func (a *Anthropic) applyAuth(h http.Header, apiKey string) {
-	switch a.auth {
-	case adapter.AuthOAuth:
-		h.Set("Authorization", "Bearer "+apiKey)
-		h.Set("anthropic-beta", adapter.AuthOAuthBetaHeader)
-	case adapter.AuthBearer:
-		h.Set("Authorization", "Bearer "+apiKey)
-	default:
-		h.Set("x-api-key", apiKey)
-	}
+	adapter.AnthropicAuthHeaders(h, a.auth, apiKey)
 }
 
 // Prepare 将规范 chat 请求转换为 Anthropic 请求：system 移至顶层，max_tokens 缺省为 4096，并合并连续同角色消息。

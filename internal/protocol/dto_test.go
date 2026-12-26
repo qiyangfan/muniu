@@ -23,9 +23,9 @@ func TestCacheReadKeys_去重与非空(t *testing.T) {
 	}
 }
 
-// TestCacheReadKeys_三方言键在表内 对拍:读侧判定(proxy/cache_affinity extractCacheRead)
-// 与写侧归一(adapter openai 平铺回落/deepseek quirk/anthropic 桥接)共享此表,
-// 任一方言键缺失会导致缓存读证据判定漏掉该族上游,这里把三族代表键钉死。
+// TestCacheReadKeys_三方言键在表内 对拍:读侧缓存读证据判定(proxy/cache_affinity
+// extractCacheRead)以本表为唯一键集,任一方言键缺失会漏掉该族上游的缓存读证据,
+// 这里把三族代表键钉死;写侧归一为结构化字段,新增方言键须表与写侧同步。
 func TestCacheReadKeys_三方言键在表内(t *testing.T) {
 	required := []string{
 		"cached_tokens",           // openai/moonshot 顶层与 details 嵌套

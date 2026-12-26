@@ -3,11 +3,13 @@ package obskit
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 )
@@ -17,9 +19,12 @@ func TestHMACSHA256与HexSha256(t *testing.T) {
 	if got := HexSha256("abc"); got != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
 		t.Fatalf("HexSha256 摘要漂移: %s", got)
 	}
-	// HMAC 对已知向量:HMAC-SHA256(key="k",msg="m")
-	if len(HMACSHA256([]byte("k"), "m")) != 32 {
-		t.Fatal("HMACSHA256 应产出 32 字节摘要")
+	// RFC 4231 TC#1 独立固定向量:HMAC-SHA256(key=0x0b×20, data="Hi There")。
+	// 签名原语不得以实现自身当预言(项目曾有签名链测试同源自洽、真机
+	// SignatureDoesNotMatch 事故),必须对公开测试向量逐字节对拍。
+	const want = "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+	if got := hex.EncodeToString(HMACSHA256([]byte(strings.Repeat("\x0b", 20)), "Hi There")); got != want {
+		t.Fatalf("HMACSHA256 摘要漂移: %s", got)
 	}
 }
 

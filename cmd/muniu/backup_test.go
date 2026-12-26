@@ -2,6 +2,7 @@ package main
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,22 +20,22 @@ func TestDefaultBackupDirShape(t *testing.T) {
 	}
 }
 
-// TestBackupSubArgs 子命令判定，容忍 -c 前置；首个位置参数非 backup/restore 即否。
+// TestBackupSubArgs 子命令判定，容忍 -c 前置；返回剥去子命令词的剩余参数。
 func TestBackupSubArgs(t *testing.T) {
 	cases := []struct {
 		args []string
 		want bool
-		rest string
+		rest []string
 	}{
-		{[]string{"muniu"}, false, ""},
-		{[]string{"muniu", "backup"}, true, "backup"},
-		{[]string{"muniu", "-c", "x.yaml", "restore", "dir"}, true, "restore"},
-		{[]string{"muniu", "keys", "list"}, false, ""},
-		{[]string{"muniu", "-c", "x.yaml", "backup", "--output", "d"}, true, "backup"},
+		{[]string{"muniu"}, false, nil},
+		{[]string{"muniu", "backup"}, true, nil},
+		{[]string{"muniu", "-c", "x.yaml", "restore", "dir"}, true, []string{"dir"}},
+		{[]string{"muniu", "keys", "list"}, false, nil},
+		{[]string{"muniu", "-c", "x.yaml", "backup", "--output", "d"}, true, []string{"--output", "d"}},
 	}
 	for _, c := range cases {
 		rest, ok := backupSubArgs(c.args)
-		if ok != c.want || (ok && rest[0] != c.rest) {
+		if ok != c.want || (ok && !slices.Equal(rest, c.rest)) {
 			t.Fatalf("backupSubArgs(%v) = (%v,%v), want (%v,%v)", c.args, rest, ok, c.rest, c.want)
 		}
 	}

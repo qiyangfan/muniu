@@ -703,12 +703,8 @@ func newMeteringPipeline(
 		},
 	}
 	if cfg.Metering.Sink == "control" {
-		bufferCap := cfg.Metering.BufferCapacity
-		if bufferCap <= 0 {
-			bufferCap = 1_000_000
-		}
 		opts.Remote = control.NewUsageSink(ctx, db, controlClient)
-		opts.Buffer = metering.NewBufferStore(ctx, db, bufferCap)
+		opts.Buffer = metering.NewBufferStore(ctx, db, cfg.Metering.BufferCapacity)
 	}
 	return metering.NewPipeline(ctx, db, opts, logger)
 }
@@ -799,7 +795,7 @@ func restoreMemberProjections(ctx context.Context, db *sql.DB, logger *slog.Logg
 		}
 	}
 	if provider.KeyStrategy == config.KeyStrategyRemaining {
-		quota.ReplaceMemberBalances(ctx, db, settlement, provider.Name, logger, pool)
+		quota.RefreshMemberBalances(ctx, db, settlement, provider.Name, logger, applyMemberBalances(pool))
 	}
 }
 
@@ -1077,7 +1073,7 @@ func registerPlugin(ctx context.Context, reg *plugin.Registry, pc config.PluginC
 	}
 	mib := pc.MemoryLimitMiB
 	if mib == 0 {
-		mib = 64 // 与 plugin.ResourceDefaults 对齐，config 层保持零值语义
+		mib = plugin.DefaultMemoryLimitPages * 64 / 1024 // 由 ResourceDefaults 推导 MiB，缺省调整时两处不漂移
 	}
 	if _, _, err := reg.Register(ctx, plugin.Options{
 		Name:             pc.Name,

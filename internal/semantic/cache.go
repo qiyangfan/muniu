@@ -64,15 +64,27 @@ func NormalizeText(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-// TemperatureAdmissible 温度准入：显式 temperature ≤ 0.3 才可缓存；nil 视为缺省 1.0，不可缓存。
+// 语义缓存准入阈值单源:写侧(proxy/cache.go 入库门槛)与读侧(本包 ResponseAdmissible)
+// 必须共用同一事实点,任一侧单独调值都会造成「写进去读不出来」的准入不对称。
+const (
+	// MaxCacheableInputTokens 入站 token 准入上限,超过不缓存。
+	MaxCacheableInputTokens = 8000
+	// MaxCacheableTemperature 温度准入上限:显式 temperature ≤ 此值才可缓存。
+	MaxCacheableTemperature = 0.3
+	// SemanticTopK 语义检索召回数。
+	SemanticTopK = 5
+)
+
+// TemperatureAdmissible 温度准入：显式 temperature ≤ MaxCacheableTemperature 才可缓存；
+// nil 视为缺省 1.0，不可缓存。
 func TemperatureAdmissible(temp *float64) bool {
-	return temp != nil && *temp <= 0.3
+	return temp != nil && *temp <= MaxCacheableTemperature
 }
 
 // ResponseAdmissible 响应侧准入：finish_reason=stop、无工具调用、JSON 合法。
-// inputTokens 为入站估算 token 数，不超过 8000 才准入。
+// inputTokens 为入站估算 token 数，不超过 MaxCacheableInputTokens 才准入。
 func ResponseAdmissible(responseBody []byte, inputTokens int) bool {
-	if inputTokens > 8000 {
+	if inputTokens > MaxCacheableInputTokens {
 		return false
 	}
 	var resp struct {
@@ -136,7 +148,7 @@ func (c *Cache) Lookup(ctx context.Context, tenantID, fingerprint string, vec []
 		return c.hit(ctx, row)
 	}
 	// 二级：语义相似，经向量检索、租户过滤和阈值判断。
-	for _, h := range c.ix.TopK(vec, 5) {
+	for _, h := range c.ix.TopK(vec, SemanticTopK) {
 		if h.Score < c.opts.Threshold {
 			break // 分数降序，后续更低。
 		}

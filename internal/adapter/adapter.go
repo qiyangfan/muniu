@@ -53,6 +53,22 @@ const (
 // 探针(probe)两处出站共用此单源,值修正只动此处(真机形态实证前不声称准确,ADR-0021)。
 const AuthOAuthBetaHeader = "oauth-2025-04-20"
 
+// AnthropicAuthHeaders anthropic 三态鉴权头的唯一实现:oauth 走 Bearer + 官方 beta 头
+// (订阅账号凭据形态),bearer 走国内分支文档口径,缺省走协议标准 x-api-key。数据面
+// bridge.applyAuth 与健康探针 setProbeAuth 均委托此处——三态曾两处手抄,探针缺 oauth
+// 分支导致免费探针连续 401 误熔断可用渠道(评审域三 P1),单源后不再可能漂移。
+func AnthropicAuthHeaders(h http.Header, auth, key string) {
+	switch auth {
+	case AuthOAuth:
+		h.Set("Authorization", "Bearer "+key)
+		h.Set("anthropic-beta", AuthOAuthBetaHeader)
+	case AuthBearer:
+		h.Set("Authorization", "Bearer "+key)
+	default:
+		h.Set("x-api-key", key)
+	}
+}
+
 // AuthDecl 渲染 auth 声明值域(config 校验文案与 For 拒绝文案单源,新增值只改此处)。
 func AuthDecl() string {
 	return "空|" + AuthBearer + "|" + AuthOAuth

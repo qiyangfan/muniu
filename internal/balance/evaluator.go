@@ -6,6 +6,8 @@ import (
 	"math"
 	"strconv"
 	"time"
+
+	"github.com/solvela/muniu/internal/metering"
 )
 
 // 规则键形态:below 为绝对阈值规则,tier:<hours> 为剩余时间档位规则,burn_spike 为燃速突变
@@ -219,7 +221,7 @@ func evalBurnSpike(in EvaluateInput, r Rule, st RuleState) (RuleState, *Firing) 
 	f := Firing{
 		RuleKey: r.Key, Severity: "warning", At: in.Now,
 		Summary: fmt.Sprintf("渠道 %s 日均消耗突增至约 %s 倍(上一窗口日均 %s credit/天 → 当前 %s)",
-			in.Provider, ratioText(ratio), FormatCredits(in.PrevBurnPerDay), FormatCredits(in.CurBurnPerDay)),
+			in.Provider, ratioText(ratio), metering.FormatPrice(in.PrevBurnPerDay), metering.FormatPrice(in.CurBurnPerDay)),
 		Context: map[string]any{
 			"provider": in.Provider, "rule": r.Key,
 			"prev_burn_per_day_credits": in.PrevBurnPerDay, "cur_burn_per_day_credits": in.CurBurnPerDay,
@@ -250,10 +252,10 @@ func evalCliff(in EvaluateInput, r Rule, st RuleState) (RuleState, *Firing) {
 		RuleKey: r.Key, Severity: "warning", At: in.Now,
 		Summary: fmt.Sprintf("渠道 %s 的 key %s 余额骤降约 %s%%(%s → %s %s)",
 			in.Provider, tr.KeyID, percentText(dropMilli),
-			FormatCredits(tr.PrevCredits), FormatCredits(tr.CurrCredits), tr.Currency),
+			metering.FormatPrice(tr.PrevCredits), metering.FormatPrice(tr.CurrCredits), tr.Currency),
 		Context: map[string]any{
 			"provider": in.Provider, "rule": r.Key, "key_id": tr.KeyID,
-			"prev_balance": FormatCredits(tr.PrevCredits), "curr_balance": FormatCredits(tr.CurrCredits),
+			"prev_balance": metering.FormatPrice(tr.PrevCredits), "curr_balance": metering.FormatPrice(tr.CurrCredits),
 			"currency": tr.Currency, "drop_ratio_milli": dropMilli,
 		},
 	}
@@ -301,7 +303,7 @@ func evalBelow(in EvaluateInput, r Rule, st RuleState) (RuleState, *Firing) {
 	}
 	f := newFiring(in, r.Key, "critical",
 		fmt.Sprintf("渠道 %s 有效余额 %s %s 已低于告警阈值 %s",
-			in.Provider, FormatCredits(value), in.Est.PrimaryCurrency, FormatCredits(threshold)))
+			in.Provider, metering.FormatPrice(value), in.Est.PrimaryCurrency, metering.FormatPrice(threshold)))
 	return fire(st, f), &f
 }
 
@@ -309,7 +311,7 @@ func evalBelow(in EvaluateInput, r Rule, st RuleState) (RuleState, *Firing) {
 func newFiring(in EvaluateInput, ruleKey, severity, summary string) Firing {
 	ctx := map[string]any{"provider": in.Provider, "rule": ruleKey}
 	if in.Est.MinEffective != nil {
-		ctx["balance"] = FormatCredits(*in.Est.MinEffective)
+		ctx["balance"] = metering.FormatPrice(*in.Est.MinEffective)
 		ctx["currency"] = in.Est.PrimaryCurrency
 	}
 	if in.Est.RemainingHours != nil {

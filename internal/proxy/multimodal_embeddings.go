@@ -235,19 +235,7 @@ func (p *Proxy) multimodalReadErr(r *http.Request, m *meterState, err error) (bo
 // multimodalNon2xx 原生多模态向量非 2xx：暂存原样信封，交候选循环透传或归类。
 func (p *Proxy) multimodalNon2xx(r *http.Request, ad adapter.Adapter,
 	m *meterState, resp *http.Response, respBody []byte) (bool, failover.ErrorClass) {
-	class := ad.Classify(resp.StatusCode, respBody)
-	m.creditEvidence = isCreditExhausted(resp.StatusCode, respBody)
-	m.status, m.class = "error", class
-	m.upstreamBody, m.upstreamStatus = respBody, resp.StatusCode
-	m.upstreamHeaders = resp.Header.Clone()
-	m.upstreamCT = resp.Header.Get("Content-Type")
-	m.upstreamMsg = upstreamMessage(respBody, "上游供应商返回错误")
-	if class == failover.ClassRateLimited {
-		m.retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
-	}
-	p.logger.Warn("原生多模态向量上游非 2xx", "request_id", loggingRequestID(r.Context()),
-		"status", resp.StatusCode, "error_detail", truncateForLog(respBody))
-	return true, class
+	return true, p.absorbNon2xx(r, ad, m, resp, respBody, true, true)
 }
 
 func writeUpstreamResponse(w http.ResponseWriter, status int, headers http.Header, body []byte) {

@@ -446,13 +446,13 @@ type chatLoopCtrl struct {
 	deadline       time.Time // 首 token 前阶段预算截止;零值=不限
 }
 
-// acquireTrial 半开试探名额;无 health 或超限返回 false(超限置 circuitSkipped)。
+// acquireTrial 半开试探名额;无 health 或超限返回 false(超限登记 skipCircuit)。
 func (p *Proxy) acquireTrial(provider string, st *chatLoopState) bool {
 	if p.health == nil {
 		return false
 	}
 	if !p.health.TrialAcquire(provider) {
-		st.circuitSkipped = true
+		st.noteSkip(skipCircuit)
 		return false
 	}
 	return true
@@ -583,7 +583,7 @@ func (p *Proxy) pickChatKey(r *http.Request, topo *topologySnapshot, cand failov
 		return key
 	}
 	// 该 provider 全部 key 冷却或禁用：跳过候选，不计错误类
-	st.otherSkipped = true
+	st.noteSkip(skipOther)
 	st.pool.note(pool.Availability(time.Now()))
 	p.alerts.Emit("keypool_exhausted:"+cand.Provider, "warning",
 		"provider "+cand.Provider+" key 池不可用(全部冷却/禁用)")
@@ -755,29 +755,28 @@ const (
 	skipCircuit skipKind = iota // 健康熔断收缩
 	skipOAuth                   // oauth lane 收窄
 	skipBridge                  // 桥接适配性豁免
+	skipOther                   // 非上述原因的候选跳过，如 key 池全冷却
 )
 
-// noteSkip 登记跳过因由。
+// noteSkip 登记跳过因由；集合表达替代散 bool，新增跳因零分支扩展。
 func (st *chatLoopState) noteSkip(k skipKind) {
-	switch k {
-	case skipCircuit:
-		st.circuitSkipped = true
-	case skipOAuth:
-		st.oauthSkipped = true
-	case skipBridge:
-		st.bridgeSkipped = true
+	if st.skipped == nil {
+		st.skipped = make(map[skipKind]bool)
 	}
+	st.skipped[k] = true
+}
+
+// soleSkip 唯一跳因判定：整体无上游错误且恰好只登记过这一种跳因。
+func (st *chatLoopState) soleSkip(k skipKind) bool {
+	return st.last == "" && len(st.skipped) == 1 && st.skipped[k]
 }
 
 // chatLoopState 候选循环的跨轮状态。
 type chatLoopState struct {
-	last           failover.ErrorClass
-	attempts       int             // 真实上游尝试数(跳过不计)
-	bridgeSkipped  bool            // 桥接适配性豁免跳过
-	otherSkipped   bool            // 非桥接原因的候选跳过，如 key 池全冷却
-	circuitSkipped bool            // 健康熔断收缩的候选跳过;唯一跳过原因时快速失败
-	oauthSkipped   bool            // oauth lane 收窄跳过;唯一跳过原因时显式信封
-	pool           poolSkipTracker // key 池不可用跳过与恢复时刻
+	last     failover.ErrorClass
+	attempts int               // 真实上游尝试数(跳过不计)
+	skipped  map[skipKind]bool // 跳因集合:登记过的种类数即跳因数,唯一跳因判定 O(1)
+	pool     poolSkipTracker   // key 池不可用跳过与恢复时刻
 }
 
 // budgetExhausted 首 token 前阶段预算是否已用尽。
@@ -927,21 +926,20 @@ func (p *Proxy) finishChatExhausted(tw *trackWriter, r *http.Request, req *proto
 		return
 	}
 	noteStaleIfPending(sk) // hit 已判定但请求未由 stick 成功服务
-	unique := st.last == "" && !st.otherSkipped
 	// 仅当桥接豁免是唯一的跳过原因时，返回具体提示。
-	if st.bridgeSkipped && unique {
+	if st.soleSkip(skipBridge) {
 		p.writeError(tw, r, protocol.TypeBadRequest, bridgeToolUnsupportedCode,
 			"Anthropic 桥接暂不支持工具多轮对话(role=tool / tool_calls),请改用原生兼容上游或去除工具上下文")
 		return
 	}
 	// 仅当健康收缩是唯一跳过原因时快速失败:零上游调用,不空走全超时链
-	if st.circuitSkipped && unique {
+	if st.soleSkip(skipCircuit) {
 		p.writeError(tw, r, protocol.TypeUnavailable, providerCircuitOpenCode,
 			"上游渠道处于健康熔断期,请稍后重试;可为该别名配置多候选实现透明降级")
 		return
 	}
 	// 仅当 oauth 收窄是唯一跳过原因时显式信封:零上游调用,不伪装成供应商不可用
-	if st.oauthSkipped && unique {
+	if st.soleSkip(skipOAuth) {
 		p.writeError(tw, r, protocol.TypeBadRequest, oauthLaneUnsupportedCode,
 			"该别名的候选均为 OAuth 订阅渠道,不支持当前入站 lane(仅 chat/messages 可达),请为别名配置非 oauth 候选")
 		return
@@ -956,8 +954,9 @@ func (p *Proxy) finishChatExhausted(tw *trackWriter, r *http.Request, req *proto
 }
 
 // finishPoolExhausted 全候选仅因 key 池不可用而跳过时按限频/不可用分级;返回是否已写响应。
+// 池跳过本身登记 skipOther，此处按「唯一登记跳因是 skipOther」判定，等价于旧散 bool 全假。
 func (p *Proxy) finishPoolExhausted(tw *trackWriter, r *http.Request, st *chatLoopState) bool {
-	if !st.pool.skipped || st.last != "" || st.circuitSkipped || st.oauthSkipped || st.bridgeSkipped {
+	if !st.pool.skipped || st.last != "" || !st.soleSkip(skipOther) {
 		return false
 	}
 	return p.writePoolExhausted(tw, r, st.pool.earliest, st.pool.allRate)

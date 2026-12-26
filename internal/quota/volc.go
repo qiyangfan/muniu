@@ -11,13 +11,10 @@ package quota
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/solvela/muniu/internal/obskit"
@@ -25,12 +22,11 @@ import (
 
 // volcAFP 端点与签名作用域(官方文档固定值)。
 const (
-	volcAFPEndpoint   = "https://ark.cn-beijing.volcengineapi.com/"
-	volcAFPAction     = "GetAFPUsage"
-	volcAFPVersion    = "2024-01-01"
-	volcAFPService    = "ark"
-	volcAFPRegion     = "cn-beijing"
-	volcAFPSignedHdrs = "content-type;host;x-content-sha256;x-date"
+	volcAFPEndpoint = "https://ark.cn-beijing.volcengineapi.com/"
+	volcAFPAction   = "GetAFPUsage"
+	volcAFPVersion  = "2024-01-01"
+	volcAFPService  = "ark"
+	volcAFPRegion   = "cn-beijing"
 )
 
 type volcAFPQuerier struct {
@@ -173,37 +169,26 @@ func volcAFPWindowOf(kind string, w *volcAFPWindow) (Window, bool) {
 // finiteAFP 解析有限 AFP 数值字符串;NaN/Inf 拒绝逻辑单源 obskit.ParseFloat64(直接内联调用,
 // 不留同签名包装——包装层无额外语义,属死代码)。
 
-// signedRequest 构造 V4 签名 POST(空 JSON body;签名机制与 balance volc-bss 同族)。
+// signedRequest 构造 V4 签名 POST(空 JSON body);签名骨架单源 obskit.VolcSign。
 func (q *volcAFPQuerier) signedRequest(ctx context.Context) (*http.Request, error) {
-	now := time.Now().UTC()
-	xDate := now.Format("20060102T150405Z")
-	query := url.Values{"Action": {volcAFPAction}, "Version": {volcAFPVersion}}
-	payload := "{}"
-	payloadHash := obskit.HexSha256(payload)
-	host := obskit.HostOf(q.addr())
-	canonicalHeaders := "content-type:application/json\n" +
-		"host:" + host + "\n" +
-		"x-content-sha256:" + payloadHash + "\n" +
-		"x-date:" + xDate + "\n"
-	canonicalRequest := strings.Join([]string{
-		http.MethodPost, "/", canonicalQuery(query), canonicalHeaders, volcAFPSignedHdrs, payloadHash,
-	}, "\n")
-	scope := xDate[:8] + "/" + volcAFPRegion + "/" + volcAFPService + "/request"
-	stringToSign := strings.Join([]string{"HMAC-SHA256", xDate, scope, obskit.HexSha256(canonicalRequest)}, "\n")
-	key := obskit.SigningKey(q.secretKey, xDate[:8], volcAFPRegion, volcAFPService)
-	signature := hex.EncodeToString(obskit.HMACSHA256(key, stringToSign))
+	xDate := time.Now().UTC().Format("20060102T150405Z")
+	signed := obskit.VolcSign(obskit.V4SignParams{
+		Method: http.MethodPost, Path: "/",
+		Query:     url.Values{"Action": {volcAFPAction}, "Version": {volcAFPVersion}},
+		Payload:   "{}",
+		AccessKey: q.accessKey, SecretKey: q.secretKey, Region: volcAFPRegion, Service: volcAFPService,
+		XDate: xDate,
+	}, q.addr())
 
-	endpoint := q.addr() + "?" + canonicalQuery(query)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader([]byte(payload)))
+	endpoint := q.addr() + "?" + signed.CanonicalQuery
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		return nil, qerr(ClassParse, "quota: volc 构造请求失败: %v", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Date", xDate)
-	req.Header.Set("X-Content-Sha256", payloadHash)
-	req.Header.Set("Authorization", fmt.Sprintf(
-		"HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-		q.accessKey, scope, volcAFPSignedHdrs, signature))
+	req.Header.Set("X-Date", signed.XDate)
+	req.Header.Set("X-Content-Sha256", signed.PayloadHash)
+	req.Header.Set("Authorization", signed.Authorization)
 	return req, nil
 }
 
@@ -214,16 +199,6 @@ func (q *volcAFPQuerier) addr() string {
 	return volcAFPEndpoint
 }
 
-// volcSigningKey 已随签名内联收敛进 signedRequest(obskit.SigningKey 直调);
-// 独立包装无调用方,删除。
+// volcSigningKey 已随签名收敛进 obskit.VolcSign;volcAFPSignedHdrs 同步由骨架内置。
 
-// canonicalQuery V4 canonical query:键字典序;本源键值(Action/Version)无空格,
-// QueryEscape 与 RFC3986 编码等价。
-func canonicalQuery(query url.Values) string {
-	keys := obskit.SortKeys(query)
-	encoded := make([]string, 0, len(keys))
-	for _, k := range keys {
-		encoded = append(encoded, url.QueryEscape(k)+"="+url.QueryEscape(query.Get(k)))
-	}
-	return strings.Join(encoded, "&")
-}
+// canonicalQuery 已随签名收敛进 obskit.VolcSign(返回值挂在 V4SignedOutput.CanonicalQuery)。

@@ -60,7 +60,7 @@ func (p *Proxy) lookupCacheFor(tenantID string, r *http.Request,
 		return skip()
 	}
 	inputTokens, _ := metering.CountTokens(string(inputText), req.Model)
-	if inputTokens > 8000 {
+	if inputTokens > semantic.MaxCacheableInputTokens {
 		return skip()
 	}
 	// tools 指纹恒空串：请求级 tools 已整体排除出缓存，Fingerprint 形参保留给未来细粒度准入。

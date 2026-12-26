@@ -3,9 +3,7 @@ package balance
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -62,63 +60,27 @@ func (q *volcBSSQuerier) Query(ctx context.Context, _ string) (Balance, error) {
 	return volcExecute(req, q.client)
 }
 
-// signedRequest 构造 V4 签名 GET 请求。
+// signedRequest 构造 V4 签名 GET 请求;签名骨架单源 obskit.VolcSign。
 func (q *volcBSSQuerier) signedRequest(ctx context.Context) (*http.Request, error) {
-	now := time.Now().UTC()
-	xDate := now.Format("20060102T150405Z")
-	query := url.Values{"Action": {volcBSSAction}, "Version": {volcBSSVersion}}
-	canonicalQuery := volcCanonicalQuery(query)
-	payloadHash := hexSha256("")
-	host := obskit.HostOf(q.addr())
-	signedHeaders := "content-type;host;x-content-sha256;x-date"
-	canonicalHeaders := "content-type:application/json\n" +
-		"host:" + host + "\n" +
-		"x-content-sha256:" + payloadHash + "\n" +
-		"x-date:" + xDate + "\n"
-	canonicalRequest := strings.Join([]string{
-		http.MethodGet, "/", canonicalQuery, canonicalHeaders, signedHeaders, payloadHash,
-	}, "\n")
+	xDate := time.Now().UTC().Format("20060102T150405Z")
+	signed := obskit.VolcSign(obskit.V4SignParams{
+		Method: http.MethodGet, Path: "/",
+		Query:     url.Values{"Action": {volcBSSAction}, "Version": {volcBSSVersion}},
+		Payload:   "",
+		AccessKey: q.accessKey, SecretKey: q.secretKey, Region: volcRegion, Service: volcService,
+		XDate: xDate,
+	}, q.addr())
 
-	scope := volcScope(xDate)
-	stringToSign := strings.Join([]string{
-		"HMAC-SHA256", xDate, scope, hexSha256(canonicalRequest),
-	}, "\n")
-	signature := hex.EncodeToString(hmacSHA256(volcSigningKey(q.secretKey, xDate[:8]), stringToSign))
-
-	endpoint := q.addr() + "?" + canonicalQuery
+	endpoint := q.addr() + "?" + signed.CanonicalQuery
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, qerr(ClassParse, "balance: volc 构造请求失败: %v", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Date", xDate)
-	req.Header.Set("X-Content-Sha256", payloadHash)
-	req.Header.Set("Authorization", fmt.Sprintf(
-		"HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-		q.accessKey, scope, signedHeaders, signature))
+	req.Header.Set("X-Date", signed.XDate)
+	req.Header.Set("X-Content-Sha256", signed.PayloadHash)
+	req.Header.Set("Authorization", signed.Authorization)
 	return req, nil
-}
-
-// volcScope V4 作用域:日期/region/service/终止符。
-func volcScope(xDate string) string {
-	return xDate[:8] + "/" + volcRegion + "/" + volcService + "/request"
-}
-
-// volcCanonicalQuery V4 canonical query:string 键字典序,RFC3986 编码(空格 %20),
-// 不用 QueryEscape 的 + 空格形态。
-func volcCanonicalQuery(query url.Values) string {
-	encoded := make([]string, 0, len(query))
-	for _, k := range obskit.SortKeys(query) {
-		encoded = append(encoded, aliyunEncode(k)+"="+aliyunEncode(query.Get(k)))
-	}
-	return strings.Join(encoded, "&")
-}
-
-// volcSigningKey V4 派生密钥链:日期 → region → service → "request"。
-// 终止符为 "request":按官方 volc-sdk-golang base/sign.go signingKeyV4 对拍修正,
-// 旧实现的 "volcengine" 与测试链同源自洽、单测测不出,2026-10-30 真机 SignatureDoesNotMatch 实证后修正。
-func volcSigningKey(secret, date string) []byte {
-	return obskit.SigningKey(secret, date, volcRegion, volcService)
 }
 
 // volcExecute 发请求并解析响应。
@@ -246,12 +208,4 @@ func volcClassOf(code string) Class {
 		}
 	}
 	return ClassUpstream
-}
-
-func hexSha256(s string) string {
-	return obskit.HexSha256(s)
-}
-
-func hmacSHA256(key []byte, msg string) []byte {
-	return obskit.HMACSHA256(key, msg)
 }

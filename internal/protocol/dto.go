@@ -69,9 +69,9 @@ type ToolCallDelta struct {
 	} `json:"function"`
 }
 
-// CacheReadKeys 缓存读方言键单源:usage 归一化(openai 兼容平铺回落)、缓存读证据判定
-// (proxy/cache_affinity)、quirk 写侧(deepseek)共享同一键表,消除注释互指耦合。
-// 键序即回落优先序。
+// CacheReadKeys 缓存读方言键单源:proxy/cache_affinity 的缓存读证据判定消费此表
+// (usage 对象两层探测,键序即判定优先序)。写侧归一是结构化字段(openai 平铺回落、
+// deepseek quirk 顶层键、anthropic 桥接归一),不经本表;新增方言键时表与写侧须同步补。
 var CacheReadKeys = []string{
 	"cached_tokens",           // openai/moonshot 顶层与 details 嵌套
 	"prompt_cache_hit_tokens", // deepseek

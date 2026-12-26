@@ -823,3 +823,32 @@ func TestClient_Post304不算投递成功(t *testing.T) {
 		t.Fatalf("POST 304 必须按失败处理: %T %v", err, err)
 	}
 }
+
+// TestRuntime_Close幂等且预算内退出 重复 Close 不 panic 不死等;启动后的循环在 cancel 后
+// 随预算正常退出(旧实现 wg.Wait() 无限等,循环卡死会拖死整个进程退出链)。
+func TestRuntime_Close幂等且预算内退出(t *testing.T) {
+	rt, err := NewRuntime(RuntimeOptions{
+		ServiceID: "svc",
+		Applier:   &recordingApplier{},
+		Logger:    testLogger(),
+		Client:    NewClient("http://127.0.0.1:1", StaticToken("token-0123456789abcdef"), time.Second),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Start(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rt.Close()
+		rt.Close() // 重复调用安全
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close 应在预算内返回,不无限等待")
+	}
+	// 零值 Runtime(未构造)Close 直接返回,不 panic。
+	var zero *Runtime
+	zero.Close()
+}

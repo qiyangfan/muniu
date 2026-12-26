@@ -70,8 +70,7 @@ func TestMemberBalances_衰减口径边界(t *testing.T) {
 		BalanceCredits: ptrInt64(42), Currency: "CNY", AsOfAt: asOf, UpdatedAt: asOf,
 	})
 
-	logger := testQuotaLogger()
-	got, err := MemberBalances(ctx, db, "CNY", "deepseek", logger)
+	got, err := MemberBalances(ctx, db, "CNY", "deepseek")
 	if err != nil {
 		t.Fatalf("MemberBalances: %v", err)
 	}
@@ -98,7 +97,7 @@ func TestMemberBalances_消耗超余额钳零(t *testing.T) {
 	})
 	insertAttributedUsage(t, db, "glm", "key-b", asOf.Add(time.Hour), false, 250)
 
-	got, err := MemberBalances(context.Background(), db, "CNY", "glm", testQuotaLogger())
+	got, err := MemberBalances(context.Background(), db, "CNY", "glm")
 	if err != nil {
 		t.Fatalf("MemberBalances: %v", err)
 	}
@@ -113,7 +112,7 @@ func TestMemberBalances_快照时间缺失不衰减(t *testing.T) {
 		Provider: "kimi", KeyID: "key-c", Source: "manual",
 		BalanceCredits: ptrInt64(800), Currency: "CNY", AsOfAt: time.Time{}, UpdatedAt: time.Now(),
 	})
-	got, err := MemberBalances(context.Background(), db, "CNY", "kimi", testQuotaLogger())
+	got, err := MemberBalances(context.Background(), db, "CNY", "kimi")
 	if err != nil {
 		t.Fatalf("MemberBalances: %v", err)
 	}
@@ -123,3 +122,37 @@ func TestMemberBalances_快照时间缺失不衰减(t *testing.T) {
 }
 
 func ptrInt64(v int64) *int64 { return &v }
+
+// TestRefreshMemberBalances_成功即回调 apply 收到完整投影且字段逐位转换。
+func TestRefreshMemberBalances_成功即回调(t *testing.T) {
+	db := openProjectionDB(t)
+	asOf := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	writeBalanceSnapshot(t, db, store.BalanceSnapshot{
+		Provider: "glm", KeyID: "key-r", Source: "manual",
+		BalanceCredits: ptrInt64(1000), Currency: "CNY", AsOfAt: asOf, UpdatedAt: asOf,
+	})
+
+	var got map[string]MemberBalance
+	RefreshMemberBalances(context.Background(), db, "CNY", "glm", testQuotaLogger(),
+		func(balances map[string]MemberBalance) { got = balances })
+	if got == nil {
+		t.Fatal("查询成功必须回调 apply(池等待完整快照替换)")
+	}
+	if got["key-r"].Credits != 1000 || got["key-r"].Currency != "CNY" {
+		t.Fatalf("投影字段漂移: %+v", got["key-r"])
+	}
+}
+
+// TestRefreshMemberBalances_失败零回调 查询失败仅留痕、不得回调 apply——
+// 这是「池零接触直至完整快照就绪」的钱相关不变量;回调即把残缺投影提交进池。
+func TestRefreshMemberBalances_失败零回调(t *testing.T) {
+	db := openProjectionDB(t)
+	_ = db.Close() // 关库使任何查询必败;t.Cleanup 的二次 Close 仅返回错误无副作用
+
+	called := false
+	RefreshMemberBalances(context.Background(), db, "CNY", "glm", testQuotaLogger(),
+		func(map[string]MemberBalance) { called = true })
+	if called {
+		t.Fatal("查询失败不得回调 apply(池须保持旧投影)")
+	}
+}

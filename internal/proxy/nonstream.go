@@ -5,7 +5,6 @@ package proxy
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -51,21 +50,7 @@ func (p *Proxy) attemptNonStream(w http.ResponseWriter, r *http.Request, upstrea
 	p.captureQuotaHeaders(m, resp)
 
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrBody))
-		class := ad.Classify(resp.StatusCode, b)
-
-		m.creditEvidence = isCreditExhausted(resp.StatusCode, b)
-		m.status, m.class = "error", class
-		if class == failover.ClassRateLimited {
-			m.retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
-		}
-		// 保留上游可读错误信息；最终错误信封由候选循环生成。
-		m.upstreamMsg = upstreamMessage(b, "上游供应商返回错误")
-		p.logger.Warn("上游非 2xx",
-			"request_id", loggingRequestID(r.Context()),
-			"status", resp.StatusCode,
-			"error_detail", truncateForLog(b),
-		)
+		class := p.absorbNon2xx(r, ad, m, resp, readNon2xxBody(resp), false, false)
 		return true, class
 	}
 

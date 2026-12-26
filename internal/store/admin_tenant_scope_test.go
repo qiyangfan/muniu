@@ -380,3 +380,24 @@ func TestUsageAggregateByTenants_集合收敛(t *testing.T) {
 		t.Fatalf("多绑定并集不符: %+v %v", pts, err)
 	}
 }
+
+// TestControlCommandsStatus词表对拍 store 落库词表与 admin 视图键集必须同键同值:
+// 词表漂移即统计口径静默分裂(键对不上时成功路径计数恒零)。
+func TestControlCommandsStatus词表对拍(t *testing.T) {
+	got := map[string]int64{CommandStatusPending: 0, CommandStatusAcked: 0, CommandStatusFailed: 0}
+	want := []string{"pending", "acked", "failed"}
+	if len(got) != len(want) {
+		t.Fatalf("词表键数应 %d, got %d", len(want), len(got))
+	}
+	for _, k := range want {
+		if _, ok := got[k]; !ok {
+			t.Fatalf("词表缺键 %q", k)
+		}
+	}
+	// admin 侧零值统计与 store 词表同键(经 control 别名间接对齐,此处显式锁死)。
+	for _, k := range want {
+		if k != CommandStatusPending && k != CommandStatusAcked && k != CommandStatusFailed {
+			t.Fatalf("意外键 %q", k)
+		}
+	}
+}

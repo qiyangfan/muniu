@@ -75,14 +75,27 @@ type Manager struct {
 	stop   chan struct{}
 	done   chan struct{}
 
-	mu            sync.Mutex
-	states        map[string]*ProviderState
-	aliasWins     map[string]*RingWindow // 别名换道率窗口
-	aliasFiring   map[string]bool        // switch_rate_exceeded 触发态(单次发射/回落解除)
-	providerWins  map[string]*RingWindow // 渠道被动失败率窗口
-	probeIdx      map[string]int         // 渠道探针取样轮换下标
-	trialInflight map[string]int         // 半开期在途试探数
-	client        *http.Client
+	mu       sync.Mutex
+	channels map[string]*channelState // 渠道名 → 聚合运行态(键空间:渠道名)
+	aliases  map[string]*aliasState   // 别名 → 换道率运行态(键空间:别名,与渠道名不同源)
+	client   *http.Client
+}
+
+// channelState 单渠道运行态聚合:状态机 + 被动失败率窗口 + 探针轮换下标 + 半开在途试探。
+// 四者生命周期同源于渠道名键空间,GC 一次 delete 全清,不再留幽灵字段。
+type channelState struct {
+	st       *ProviderState
+	passive  *RingWindow // 渠道被动失败率窗口(首次被动信号惰性创建)
+	probeIdx int         // 探针取样轮换下标
+	trial    int         // 半开期在途试探数
+}
+
+// aliasState 单别名换道率运行态:窗口 + switch_rate_exceeded 触发态(单次发射/回落解除);
+// lastActive 供 GC 按信号新鲜度清理热替换移除的别名。
+type aliasState struct {
+	win        *RingWindow
+	firing     bool
+	lastActive time.Time
 }
 
 // NewManager 构造并兜底缺省;调用方随后 Start()。
@@ -92,13 +105,9 @@ func NewManager(ctx context.Context, opts Options) *Manager {
 	return &Manager{
 		opts: opts, log: opts.Logger, ctx: ctx, cancel: cancel,
 		stop: make(chan struct{}), done: make(chan struct{}),
-		states:        map[string]*ProviderState{},
-		aliasWins:     map[string]*RingWindow{},
-		aliasFiring:   map[string]bool{},
-		providerWins:  map[string]*RingWindow{},
-		probeIdx:      map[string]int{},
-		trialInflight: map[string]int{},
-		client:        opts.Client,
+		channels: map[string]*channelState{},
+		aliases:  map[string]*aliasState{},
+		client:   opts.Client,
 	}
 }
 
@@ -180,27 +189,29 @@ func (m *Manager) tick(ctx context.Context) {
 	for name, ch := range m.opts.Sources() {
 		m.probeChannel(ctx, name, ch)
 	}
-	// 状态 GC:热替换移除的渠道不再有任何信号触达,超期清理,防幽灵渠道永驻管理面。
+	// 状态 GC:热替换移除的渠道/别名不再有任何信号触达,超期清理,防幽灵渠道永驻管理面。
 	// 纯按信号新鲜度清理(不比對 Sources):热替换新增渠道靠真实流量触达保持,被动统计不受影响。
 	now := m.opts.Now()
 	staleAfter := 10 * m.opts.Interval
 	m.mu.Lock()
-	for name, st := range m.states {
-		if now.Sub(st.LastActiveAt) >= staleAfter {
-			delete(m.states, name)
-			delete(m.providerWins, name) // 窗口与状态同生命周期
+	for name, cs := range m.channels {
+		if now.Sub(cs.st.LastActiveAt) >= staleAfter {
+			delete(m.channels, name) // 聚合体整删:状态/被动窗口/轮换下标/在途试探同生命周期
+		}
+	}
+	for alias, as := range m.aliases {
+		if now.Sub(as.lastActive) >= staleAfter {
+			delete(m.aliases, alias) // 别名窗口与触发态同生命周期
 		}
 	}
 	m.mu.Unlock()
 }
 
-func fmtSprint(v any) string { return fmt.Sprint(v) }
-
 // probeChannel 单渠道一轮探针(panic 隔离);无可用 key 时跳过主动探针,仍推进半开计时。
 func (m *Manager) probeChannel(ctx context.Context, name string, ch Channel) {
 	defer func() {
 		if r := recover(); r != nil {
-			m.log.Error("健康探针 panic(已按渠道隔离)", "provider", name, "error_detail", fmtSprint(r))
+			m.log.Error("健康探针 panic(已按渠道隔离)", "provider", name, "error_detail", fmt.Sprint(r))
 		}
 	}()
 	if ch.FreeProbe && ProbeSupported(ch.Adapter) && len(ch.Keys) > 0 {
@@ -218,9 +229,9 @@ func (m *Manager) probeChannel(ctx context.Context, name string, ch Channel) {
 func (m *Manager) applyProbe(name string, oc ProbeOutcome, class string, layer Reason) {
 	now := m.opts.Now()
 	m.mu.Lock()
-	st := m.stateOf(name)
-	ns, ev := applyProbe(*st, oc, class, layer, now, m.opts.FailureThreshold, m.opts.OpenFor)
-	m.states[name] = &ns
+	cs := m.channelOf(name)
+	ns, ev := applyProbe(*cs.st, oc, class, layer, now, m.opts.FailureThreshold, m.opts.OpenFor)
+	cs.st = &ns
 	m.mu.Unlock()
 	m.emitEvent(ev)
 }
@@ -229,20 +240,20 @@ func (m *Manager) applyProbe(name string, oc ProbeOutcome, class string, layer R
 func (m *Manager) advanceTick(name string) {
 	now := m.opts.Now()
 	m.mu.Lock()
-	st := m.stateOf(name)
-	ns := applyTick(*st, now)
-	m.states[name] = &ns
+	cs := m.channelOf(name)
+	ns := applyTick(*cs.st, now)
+	cs.st = &ns
 	m.mu.Unlock()
 }
 
-// stateOf 取或初始化渠道状态(调用方持锁)。
-func (m *Manager) stateOf(name string) *ProviderState {
-	if st, ok := m.states[name]; ok {
-		return st
+// channelOf 取或初始化渠道聚合运行态(调用方持锁)。
+func (m *Manager) channelOf(name string) *channelState {
+	if cs, ok := m.channels[name]; ok {
+		return cs
 	}
-	st := &ProviderState{Provider: name}
-	m.states[name] = st
-	return st
+	cs := &channelState{st: &ProviderState{Provider: name}}
+	m.channels[name] = cs
+	return cs
 }
 
 // TrialAcquire 半开期试探名额:非半开恒放行;半开期超过上限拒绝(调用方快速失败)。
@@ -252,14 +263,14 @@ func (m *Manager) TrialAcquire(name string) bool {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	st, ok := m.states[name]
-	if !ok || st.Phase != PhaseHalfOpen {
+	cs, ok := m.channels[name]
+	if !ok || cs.st.Phase != PhaseHalfOpen {
 		return true
 	}
-	if m.opts.HalfOpenMaxInflight > 0 && m.trialInflight[name] >= m.opts.HalfOpenMaxInflight {
+	if m.opts.HalfOpenMaxInflight > 0 && cs.trial >= m.opts.HalfOpenMaxInflight {
 		return false
 	}
-	m.trialInflight[name]++
+	cs.trial++
 	return true
 }
 
@@ -269,8 +280,8 @@ func (m *Manager) TrialRelease(name string) {
 		return
 	}
 	m.mu.Lock()
-	if m.trialInflight[name] > 0 {
-		m.trialInflight[name]--
+	if cs, ok := m.channels[name]; ok && cs.trial > 0 {
+		cs.trial--
 	}
 	m.mu.Unlock()
 }
@@ -282,8 +293,8 @@ func (m *Manager) Contracted(name string) bool {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	st, ok := m.states[name]
-	return ok && st.Contracted()
+	cs, ok := m.channels[name]
+	return ok && cs.st.Contracted()
 }
 
 // TrialResult 半开期真实请求试探回填(非半开态 no-op);ok = 该次尝试成功。
@@ -293,9 +304,9 @@ func (m *Manager) TrialResult(name string, ok bool) {
 	}
 	now := m.opts.Now()
 	m.mu.Lock()
-	st := m.stateOf(name)
-	ns, ev := applyTrafficTrial(*st, ok, now, m.opts.OpenFor)
-	m.states[name] = &ns
+	cs := m.channelOf(name)
+	ns, ev := applyTrafficTrial(*cs.st, ok, now, m.opts.OpenFor)
+	cs.st = &ns
 	m.mu.Unlock()
 	m.emitEvent(ev)
 }
@@ -312,25 +323,25 @@ func (m *Manager) aliasAdd(alias string, total, hit int) {
 	}
 	now := m.opts.Now()
 	m.mu.Lock()
-	win, ok := m.aliasWins[alias]
+	as, ok := m.aliases[alias]
 	if !ok {
-		win = NewRingWindow(m.opts.SwitchWindow, m.opts.SwitchMinSamples, m.opts.SwitchRateMilli)
-		m.aliasWins[alias] = win
+		as = &aliasState{win: NewRingWindow(m.opts.SwitchWindow, m.opts.SwitchMinSamples, m.opts.SwitchRateMilli)}
+		m.aliases[alias] = as
 	}
-	breached := win.Add(total, hit, now)
-	firing := m.aliasFiring[alias]
+	as.lastActive = now
+	breached := as.win.Add(total, hit, now)
 	switch {
-	case breached && !firing:
-		m.aliasFiring[alias] = true
-		ratio, _, _ := win.Snapshot(now)
+	case breached && !as.firing:
+		as.firing = true
+		ratio, _, _ := as.win.Snapshot(now)
 		m.mu.Unlock()
 		m.emit(&Event{
 			Kind: "switch_rate_exceeded", Provider: alias, At: now,
 			Summary: "别名 " + alias + " 窗口内换道率越线(" + ratioText(ratio) + "),上游可能部分劣化",
 		})
 		return
-	case !breached && firing:
-		m.aliasFiring[alias] = false // 回落解除,重新武装
+	case !breached && as.firing:
+		as.firing = false // 回落解除,重新武装
 	}
 	m.mu.Unlock()
 }
@@ -342,15 +353,13 @@ func (m *Manager) ProviderTraffic(name string, failed bool) {
 	}
 	now := m.opts.Now()
 	m.mu.Lock()
-	win, ok := m.providerWins[name]
-	if !ok {
-		win = NewRingWindow(m.opts.PassiveWindow, m.opts.PassiveMinSamples, m.opts.PassiveRateMilli)
-		m.providerWins[name] = win
+	cs := m.channelOf(name)
+	if cs.passive == nil {
+		cs.passive = NewRingWindow(m.opts.PassiveWindow, m.opts.PassiveMinSamples, m.opts.PassiveRateMilli)
 	}
-	breached := win.Add(1, boolToInt(failed), now)
-	st := m.stateOf(name)
-	ns, ev := applyPassive(*st, breached, now, m.opts.OpenFor)
-	m.states[name] = &ns
+	breached := cs.passive.Add(1, boolToInt(failed), now)
+	ns, ev := applyPassive(*cs.st, breached, now, m.opts.OpenFor)
+	cs.st = &ns
 	m.mu.Unlock()
 	m.emitEvent(ev)
 }
@@ -400,13 +409,13 @@ func (m *Manager) Snapshot() ([]ProviderView, []AliasView) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	providers := make([]ProviderView, 0, len(m.states))
-	for _, st := range m.states {
-		providers = append(providers, providerViewOf(st, srcs))
+	providers := make([]ProviderView, 0, len(m.channels))
+	for _, cs := range m.channels {
+		providers = append(providers, providerViewOf(cs.st, srcs))
 	}
-	aliases := make([]AliasView, 0, len(m.aliasWins))
-	for alias, win := range m.aliasWins {
-		aliases = append(aliases, aliasViewOf(alias, win, now))
+	aliases := make([]AliasView, 0, len(m.aliases))
+	for alias, as := range m.aliases {
+		aliases = append(aliases, aliasViewOf(alias, as.win, now))
 	}
 	return providers, aliases
 }

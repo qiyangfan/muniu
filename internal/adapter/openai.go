@@ -72,8 +72,8 @@ type openAIUsage struct {
 }
 
 // NormalizeUsage 将 OpenAI usage 转为统一形态；缺失字段按 0 处理。
-// cached/reasoning 嵌套 details 优先，缺省回落平铺方言键(与 extractCacheRead 的双摆位口径
-// 一致；方言键表单源 protocol.CacheReadKeys，与写侧 deepseek quirk 同源)。
+// cached/reasoning 嵌套 details 优先，缺省回落平铺方言键(平铺键是读侧证据判定表
+// protocol.CacheReadKeys 的 openai 族键;写侧各方言为结构化字段,不消费该表)。
 func (o *OpenAI) NormalizeUsage(raw json.RawMessage) (protocol.Usage, error) {
 	var raw_ openAIUsage
 	if err := json.Unmarshal(raw, &raw_); err != nil {

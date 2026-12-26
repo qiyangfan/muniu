@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -49,38 +50,62 @@ type Report struct {
 	AuditID    string
 }
 
-// Operation 文档化修复操作。
+// Operation 文档化修复操作。SQL 模板与参数构造随条目聚合：新增操作只加一个 map 条目，
+// 不再触碰清单、SQL 阶梯、参数阶梯三处平行结构。
 type Operation struct {
 	Name        string
 	Description string
 	Summary     string
 	MaxRowsHard int
+	SQL         string
+	ArgsFn      func(params map[string]any, maxRows int, now time.Time) ([]any, error)
 }
 
 var operations = map[string]Operation{
 	"purge-expired-semantic-cache": {
 		Name: "purge-expired-semantic-cache", Description: "清理已过期的语义缓存行",
 		Summary: "DELETE FROM semantic_cache WHERE expires_at <= now", MaxRowsHard: 1000,
+		SQL: `DELETE FROM semantic_cache WHERE id IN (
+			SELECT id FROM semantic_cache WHERE expires_at <= ? ORDER BY expires_at LIMIT ?)`,
+		ArgsFn: func(_ map[string]any, maxRows int, now time.Time) ([]any, error) {
+			return []any{now.UTC().Format(time.RFC3339Nano), maxRows}, nil
+		},
 	},
 	"purge-oidc-states": {
 		Name: "purge-oidc-states", Description: "清理过期的 OIDC 登录 state（默认 24h 前）",
 		Summary: "DELETE FROM oidc_pending_states WHERE created_at < cutoff", MaxRowsHard: 1000,
+		SQL: `DELETE FROM oidc_pending_states WHERE state_hash IN (
+			SELECT state_hash FROM oidc_pending_states WHERE created_at < ? LIMIT ?)`,
+		ArgsFn: oidcArgs,
 	},
 	"drop-buffered-usage": {
 		Name: "drop-buffered-usage", Description: "丢弃指定的计量缓冲毒丸行（seq），会丢失该批计量",
 		Summary: "DELETE FROM metering_buffer WHERE seq = ?", MaxRowsHard: 1,
+		SQL: `DELETE FROM metering_buffer WHERE seq = ?`,
+		ArgsFn: func(params map[string]any, _ int, _ time.Time) ([]any, error) {
+			return bufferArgs(params)
+		},
 	},
 	"clear-key-cooldowns": {
 		Name: "clear-key-cooldowns", Description: "清除指定 provider 的本地 key 冷却记录",
 		Summary: "DELETE FROM key_cooldowns WHERE provider = ? LIMIT n", MaxRowsHard: 1000,
+		SQL: `DELETE FROM key_cooldowns WHERE rowid IN (
+			SELECT rowid FROM key_cooldowns WHERE provider = ? LIMIT ?)`,
+		ArgsFn: func(params map[string]any, maxRows int, _ time.Time) ([]any, error) {
+			return cooldownArgs(params, maxRows)
+		},
 	},
 }
 
 // Operations 返回文档化操作清单（按名称排序稳定输出）。
 func Operations() []Operation {
-	order := []string{"clear-key-cooldowns", "drop-buffered-usage", "purge-expired-semantic-cache", "purge-oidc-states"}
-	out := make([]Operation, 0, len(order))
-	for _, name := range order {
+	names := make([]string, 0, len(operations))
+	for name := range operations {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]Operation, 0, len(names))
+	for _, name := range names {
 		out = append(out, operations[name])
 	}
 	return out
@@ -226,7 +251,7 @@ func execute(ctx context.Context, dbPath string, op Operation, params map[string
 		return Report{}, fmt.Errorf("打开运行时存储: %w", err)
 	}
 	defer func() { _ = db.Close() }()
-	args, err := opArgs(op.Name, params, maxRows, now)
+	args, err := op.ArgsFn(params, maxRows, now)
 	if err != nil {
 		return Report{}, err
 	}
@@ -235,7 +260,7 @@ func execute(ctx context.Context, dbPath string, op Operation, params map[string
 		return Report{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx, sqlFor(op.Name), args...)
+	res, err := tx.ExecContext(ctx, op.SQL, args...)
 	if err != nil {
 		return Report{}, fmt.Errorf("执行修复: %w", err)
 	}
@@ -258,41 +283,6 @@ func execute(ctx context.Context, dbPath string, op Operation, params map[string
 		return Report{}, fmt.Errorf("提交修复: %w", err)
 	}
 	return Report{Op: op.Name, Rows: rows, SQLSummary: op.Summary, AuditID: auditID}, nil
-}
-
-// sqlFor 固定 SQL 模板；操作名已白名单校验。
-func sqlFor(name string) string {
-	switch name {
-	case "purge-expired-semantic-cache":
-		return `DELETE FROM semantic_cache WHERE id IN (
-			SELECT id FROM semantic_cache WHERE expires_at <= ? ORDER BY expires_at LIMIT ?)`
-	case "purge-oidc-states":
-		return `DELETE FROM oidc_pending_states WHERE state_hash IN (
-			SELECT state_hash FROM oidc_pending_states WHERE created_at < ? LIMIT ?)`
-	case "drop-buffered-usage":
-		return `DELETE FROM metering_buffer WHERE seq = ?`
-	case "clear-key-cooldowns":
-		return `DELETE FROM key_cooldowns WHERE rowid IN (
-			SELECT rowid FROM key_cooldowns WHERE provider = ? LIMIT ?)`
-	default:
-		return ""
-	}
-}
-
-// opArgs 参数校验与绑定。
-func opArgs(name string, params map[string]any, maxRows int, now time.Time) ([]any, error) {
-	switch name {
-	case "purge-expired-semantic-cache":
-		return []any{now.UTC().Format(time.RFC3339Nano), maxRows}, nil
-	case "purge-oidc-states":
-		return oidcArgs(params, maxRows, now)
-	case "drop-buffered-usage":
-		return bufferArgs(params)
-	case "clear-key-cooldowns":
-		return cooldownArgs(params, maxRows)
-	default:
-		return nil, errors.New("未注册的修复操作")
-	}
 }
 
 // oidcArgs 过期 OIDC state 清理参数。

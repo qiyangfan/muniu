@@ -102,9 +102,9 @@ func (c *Config) validateServer(add problemAdder) {
 			add("server.timeouts 不可为负: %+v", c.Server.Timeouts)
 		}
 	}
-	t.Dial = nonZeroInt64(t.Dial, 5)
-	t.FirstToken = nonZeroInt64(t.FirstToken, 60)
-	t.ChunkIdle = nonZeroInt64(t.ChunkIdle, 30)
+	t.Dial = zeroTo(t.Dial, int64(5))
+	t.FirstToken = zeroTo(t.FirstToken, int64(60))
+	t.ChunkIdle = zeroTo(t.ChunkIdle, int64(30))
 	validateFailoverBudget(t, add)
 }
 
@@ -116,14 +116,6 @@ func validateFailoverBudget(t *Timeouts, add problemAdder) {
 	if t.MaxAttempts != nil && *t.MaxAttempts < 0 {
 		add("server.timeouts.max_attempts(%d) 不可为负(0=不限)", *t.MaxAttempts)
 	}
-}
-
-// nonZeroInt64 0 取缺省;非零(含负值,由各自负值闸拒绝)原样保留。
-func nonZeroInt64(v, def int64) int64 {
-	if v != 0 {
-		return v
-	}
-	return def
 }
 
 // validateLog 日志级别与格式:空取缺省,非空须在枚举内。
@@ -155,14 +147,17 @@ func (c *Config) validateMetering(add problemAdder) {
 	if m.BufferCapacity < 0 {
 		add("metering.buffer_capacity 不可为负")
 	}
-	validateMeteringSink(c.ControlPlane.Managed(), m.Sink, m.BufferCapacity, m.FlushBatch, add)
-	if m.Sink == "" { // 缺省随模式物化：managed 必报锦官，standalone 本地
+	if m.BufferCapacity == 0 { // 缺省物化，消费方(main.go)不再各自兜底
+		m.BufferCapacity = 1_000_000
+	}
+	if m.Sink == "" { // 缺省随模式物化：managed 必报锦官，standalone 本地；先物化再校验，容量约束对默认 sink 同样生效
 		if c.ControlPlane.Managed() {
 			m.Sink = "control"
 		} else {
 			m.Sink = "local"
 		}
 	}
+	validateMeteringSink(c.ControlPlane.Managed(), m.Sink, m.BufferCapacity, m.FlushBatch, add)
 }
 
 // validateMeteringSink sink 取值与 control 形态下的容量约束。
@@ -179,7 +174,7 @@ func validateMeteringSink(managed bool, sink string, bufferCapacity, flushBatch 
 			add("metering.sink=control 需要 control_plane.mode=managed")
 		}
 		// 缓冲容量须 ≥ 攒批量，否则单批永远装不进缓冲，续传死锁
-		if bufferCapacity != 0 && bufferCapacity < flushBatch {
+		if bufferCapacity < flushBatch {
 			add("metering.buffer_capacity(%d) 不可小于 flush_batch(%d)", bufferCapacity, flushBatch)
 		}
 	default:

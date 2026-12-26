@@ -1,6 +1,11 @@
 // 统一出站错误信封形态与 HTTP 状态映射。
 package protocol
 
+import (
+	"encoding/json"
+	"net/http"
+)
+
 // 信封 error.type 的取值常量。
 const (
 	TypeBadRequest    = "bad_request"
@@ -58,4 +63,14 @@ func StatusForType(typ string) int {
 		return s
 	}
 	return 500
+}
+
+// WriteError 信封写出单源：「Set Content-Type → WriteHeader → json.Encode」三行样板
+// 曾在各 handler 包逐份手抄（ratelimit/auth/server/serviceapi 等），信封加字段时需逐处
+// 同步，漏一处即信封口径分裂；写出是 DTO 与状态映射的自然延伸，不新增依赖方向。
+// 特殊响应头（Retry-After、Cache-Control 等）由调用方在调用前自设。
+func WriteError(w http.ResponseWriter, status int, typ, code, msg, requestID string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(NewErrorEnvelope(typ, code, msg, requestID))
 }

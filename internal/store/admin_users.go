@@ -283,12 +283,27 @@ func patchDisabled(ctx context.Context, db patchExecutor, subject string, disabl
 	return err
 }
 
+// Admin scope 取值(对外契约字面量,落库 scope 列与管理面判定同源):范围写入校验与
+// 判定一律走常量,禁止散落字面量比较;admin 包经别名引用同一单源。
+const (
+	ScopeGlobal = "GLOBAL"
+	ScopeTenant = "TENANT"
+)
+
+// 控制面命令状态词表(落库 status 列单源):store 是被依赖方,control 经别名引用同一
+// 词表,两侧不再各自维护字面量(词表漂移即状态机静默错乱)。
+const (
+	CommandStatusPending = "pending" // 已认领待执行(中断残留可恢复)
+	CommandStatusAcked   = "acked"   // 执行成功终态
+	CommandStatusFailed  = "failed"  // 执行失败终态
+)
+
 // validateScope 范围写入的输入契约:值域、GLOBAL 不得带绑定、租户 id 非空。
 func validateScope(scope string, ids []string) error {
-	if scope != "GLOBAL" && scope != "TENANT" {
+	if scope != ScopeGlobal && scope != ScopeTenant {
 		return MarkBusiness(fmt.Errorf("store: 未知 scope %q", scope))
 	}
-	if scope == "GLOBAL" && len(ids) > 0 {
+	if scope == ScopeGlobal && len(ids) > 0 {
 		return MarkBusiness(errors.New("store: GLOBAL 范围不允许携带租户绑定"))
 	}
 	for _, id := range ids {

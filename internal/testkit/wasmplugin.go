@@ -41,6 +41,8 @@ const (
 	FixtureFreeLoop
 	// FixtureModifyMultimodalModel 改写为包含 input.contents 的原生向量请求，model=alias-b。
 	FixtureModifyMultimodalModel
+	// FixtureModifyImageModel 改写为合法 images 体，model=alias-b；images lane 专项。
+	FixtureModifyImageModel
 )
 
 // ABI 常量与宿主实现的 plugin 包单向对齐，此处仅复制 fixture 所需字面量，
@@ -66,6 +68,10 @@ const (
 const fxModelBody = `{"model":"alias-b","messages":[{"role":"user","content":"hi"}]}`
 
 const fxMultimodalModelBody = `{"model":"alias-b","input":{"contents":[{"text":"hi"}]}}`
+
+// fxImageModelBody FixtureModifyImageModel 的常量改写产物，合法 images 体；model 为
+// 白名单外别名 alias-b，验证 images lane 插件改写 model 后的重路由/白名单时序。
+const fxImageModelBody = `{"model":"alias-b","prompt":"a cat","n":1}`
 
 // FixturePlugin 装配一个最小插件二进制。
 func FixturePlugin(kind PluginFixtureKind) []byte {
@@ -278,7 +284,7 @@ func FixturePlugin(kind PluginFixtureKind) []byte {
 	// hook_request_body
 	b = &wasmBin{}
 	switch kind {
-	case FixtureModify, FixtureModifyModel, FixtureModifyMultimodalModel:
+	case FixtureModify, FixtureModifyModel, FixtureModifyMultimodalModel, FixtureModifyImageModel:
 		b.u8(0x00)
 		b.i32const(fxVerdictModified)
 		b.u8(0x0b)
@@ -331,6 +337,8 @@ func FixturePlugin(kind PluginFixtureKind) []byte {
 		b.i64const(int64(fxResultOff)<<32 | 6) // "MASKED"
 	case FixtureModifyModel:
 		b.i64const(int64(fxResultOff)<<32 | int64(len(fxModelBody))) // 常量合法 chat 体，model=alias-b。
+	case FixtureModifyImageModel:
+		b.i64const(int64(fxResultOff)<<32 | int64(len(fxImageModelBody)))
 	case FixtureModifyMultimodalModel:
 		b.i64const(int64(fxResultOff)<<32 | int64(len(fxMultimodalModelBody)))
 	case FixtureReject:
@@ -369,6 +377,8 @@ func FixturePlugin(kind PluginFixtureKind) []byte {
 		segs = [][2]any{{fxResultOff, fxModelBody}}
 	case FixtureModifyMultimodalModel:
 		segs = [][2]any{{fxResultOff, fxMultimodalModelBody}}
+	case FixtureModifyImageModel:
+		segs = [][2]any{{fxResultOff, fxImageModelBody}}
 	case FixtureReject:
 		segs = [][2]any{{fxResultOff, "pii detected"}}
 	case FixtureCfg:

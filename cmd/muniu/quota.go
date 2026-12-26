@@ -253,7 +253,7 @@ func refreshStrategyProxies(ctx context.Context, db *sql.DB, settlement string,
 		case config.KeyStrategyLeastUsed:
 			refreshMemberSpend(ctx, db, logger, provider.Name, pool)
 		case config.KeyStrategyRemaining:
-			refreshMemberBalances(ctx, db, settlement, logger, provider.Name, pool)
+			quota.RefreshMemberBalances(ctx, db, settlement, provider.Name, logger, applyMemberBalances(pool))
 		}
 	}
 }
@@ -269,11 +269,16 @@ func refreshMemberSpend(ctx context.Context, db *sql.DB, logger *slog.Logger,
 	pool.ReplaceMemberSpends(spend)
 }
 
-// refreshMemberBalances 刷新 remaining 的逐 key 有效余额代理;计算与原子替换收敛在
-// quota.ReplaceMemberBalances 单源(与启动恢复同一路径,防两处口径漂移)。
-func refreshMemberBalances(ctx context.Context, db *sql.DB, settlement string,
-	logger *slog.Logger, provider string, pool *keypool.Pool) {
-	quota.ReplaceMemberBalances(ctx, db, settlement, provider, logger, pool)
+// applyMemberBalances 余额投影入池回调:quota.MemberBalance → keypool 投影形态
+// (装配层转换,quota 不 import keypool,与 quotaWindowRecords 同纪律)。
+func applyMemberBalances(pool *keypool.Pool) func(map[string]quota.MemberBalance) {
+	return func(balances map[string]quota.MemberBalance) {
+		projections := make(map[string]keypool.MemberBalanceProjection, len(balances))
+		for id, mb := range balances {
+			projections[id] = keypool.MemberBalanceProjection{Credits: mb.Credits, Currency: mb.Currency}
+		}
+		pool.ReplaceMemberBalances(projections)
+	}
 }
 
 // quotaWindowRecords 存储档案行 → 池恢复记录(装配层转换,store 不 import keypool)。
@@ -294,7 +299,7 @@ func quotaWindowRecords(rows []store.MemberQuotaRow) []keypool.WindowRecord {
 	return out
 }
 
-// quotaKeepSet 档案孤儿对账保留集:池成员全量;volc-ark 渠道额外保留账户哨兵行。
+// providerQuotaKind 渠道额度源种类投影:未声明或 none 返回空串(无源不观测)。
 func providerQuotaKind(prov config.Provider) string {
 	if prov.Quota == nil || prov.Quota.Kind == config.QuotaKindNone {
 		return ""

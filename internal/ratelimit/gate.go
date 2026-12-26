@@ -4,7 +4,6 @@
 package ratelimit
 
 import (
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -194,10 +193,8 @@ func (g *Gate) observe(scope, reason string, r *http.Request, info *auth.KeyInfo
 
 // denyQuota 402 信封。
 func (g *Gate) denyQuota(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(protocol.StatusForType(protocol.TypeQuotaExceeded))
-	_ = json.NewEncoder(w).Encode(protocol.NewErrorEnvelope(
-		protocol.TypeQuotaExceeded, "quota_exceeded", "当日配额已用尽", logging.RequestIDFrom(r.Context())))
+	protocol.WriteError(w, protocol.StatusForType(protocol.TypeQuotaExceeded),
+		protocol.TypeQuotaExceeded, "quota_exceeded", "当日配额已用尽", logging.RequestIDFrom(r.Context()))
 }
 
 // deny429 429 信封 + Retry-After。
@@ -207,15 +204,11 @@ func (g *Gate) deny429(w http.ResponseWriter, r *http.Request, retry time.Durati
 		secs = 1
 	}
 	w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(protocol.StatusForType(protocol.TypeRateLimited))
-	_ = json.NewEncoder(w).Encode(protocol.NewErrorEnvelope(
-		protocol.TypeRateLimited, "rate_limited", "请求过于频繁,请稍后重试", logging.RequestIDFrom(r.Context())))
+	protocol.WriteError(w, protocol.StatusForType(protocol.TypeRateLimited),
+		protocol.TypeRateLimited, "rate_limited", "请求过于频繁,请稍后重试", logging.RequestIDFrom(r.Context()))
 }
 
 // writeDeny 非 429/402 的拒绝信封（安全类失败关闭）。
 func (g *Gate) writeDeny(w http.ResponseWriter, r *http.Request, status int, typ, code, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(protocol.NewErrorEnvelope(typ, code, msg, logging.RequestIDFrom(r.Context())))
+	protocol.WriteError(w, status, typ, code, msg, logging.RequestIDFrom(r.Context()))
 }

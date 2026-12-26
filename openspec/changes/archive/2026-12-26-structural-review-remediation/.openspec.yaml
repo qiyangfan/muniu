@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-26
+goal: 全仓结构审查七分片修复与收尾四项,72 文件 +1528/−1095,make check 全绿
+skip_specs: true

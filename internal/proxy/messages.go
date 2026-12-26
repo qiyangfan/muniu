@@ -13,8 +13,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strconv"
-	"strings"
 
 	"github.com/solvela/muniu/internal/logging"
 	"github.com/solvela/muniu/internal/protocol"
@@ -50,14 +48,13 @@ func (p *Proxy) HandlerMessages() http.Handler {
 		if res.Chat != nil {
 			payload = res.Chat.Raw
 		}
-		r2 := withInbound(r.Clone(r.Context()), nat)
-		r2.Body = io.NopCloser(bytes.NewReader(payload))
-		r2.ContentLength = int64(len(payload))
-		r2.Header.Set("Content-Length", strconv.Itoa(len(payload)))
+		r2 := rebuildInboundRequest(r, nat, payload)
 
 		msgID := "msg_" + logging.RequestIDFrom(r.Context())
 		if res.Stream {
-			sw := &messagesStreamWriter{ResponseWriter: w, enc: protocol.NewMessagesStreamEncoder(msgID, res.Model)}
+			sw := &messagesStreamWriter{enc: protocol.NewMessagesStreamEncoder(msgID, res.Model)}
+			sw.ResponseWriter = w
+			sw.sink = sw // 骨架协议钩子回接自身
 			defer sw.finish()
 			p.handleChat(sw, r2)
 			return
@@ -115,41 +112,13 @@ func writeMessagesError(w http.ResponseWriter, status int, typ, msg string) {
 	})
 }
 
-// ---- 非流式：缓冲后 200 成功体改写为 message 对象；错误信封原样透传 ----
-// 直通模式位：恒等写，零缓冲零改写，升格 400、错误透传、直通响应均经此保真。
+// ---- 非流式：骨架承载状态位与缓冲；翻译路径 200 成功体改写为 message 对象，
+// 错误信封原样透传（bufferErrors=false） ----
 
 type messagesNonStreamWriter struct {
-	http.ResponseWriter
-	msgID   string
-	model   string
-	status  int
-	body    bytes.Buffer
-	flushed bool
-	native  bool
-}
-
-func (w *messagesNonStreamWriter) setNativeMode(n bool) {
-	if w.flushed {
-		return // 已提交绝不切换，既有不变式
-	}
-	w.native = n
-}
-
-func (w *messagesNonStreamWriter) WriteHeader(code int) {
-	w.status = code
-	w.ResponseWriter.WriteHeader(code)
-	w.flushed = true
-}
-
-func (w *messagesNonStreamWriter) Write(b []byte) (int, error) {
-	if w.status == 0 {
-		w.status = http.StatusOK
-		w.ResponseWriter.WriteHeader(http.StatusOK)
-	}
-	if w.native || w.status != http.StatusOK {
-		return w.ResponseWriter.Write(b) // 直通恒等写或错误信封直写，不缓冲
-	}
-	return w.body.Write(b)
+	bufferedNonStreamCore
+	msgID string
+	model string
 }
 
 // flush 在委托返回后执行：翻译路径 200 成功体改写为 message 对象，直通恒等写无缓冲。
@@ -164,101 +133,22 @@ func (w *messagesNonStreamWriter) flush() {
 	_, _ = w.ResponseWriter.Write(out)
 }
 
-// ---- 流式：SSE 帧翻译为 Anthropic 事件，[DONE] 转 message_delta+message_stop，流中错误帧转 error ----
-// 直通模式位：恒等透传上游原字节，含真实 message_start usage 与上游错误 JSON，零反向映射。
+// ---- 流式：骨架承载直通位、分帧泵与首帧不变式；协议差异经 sink 注入，
+// [DONE] 转 message_delta+message_stop，流中错误帧转 error ----
 
 type messagesStreamWriter struct {
-	http.ResponseWriter
-	enc      *protocol.MessagesStreamEncoder
-	created  bool
-	finished bool
-	native   bool   // 直通模式位，setNativeMode 仅首字节提交前生效
-	tail     []byte // 半帧残留：SSE 以 \n\n 分隔，Write 边界不保证对齐
+	sseStreamCore
+	enc *protocol.MessagesStreamEncoder
 }
 
-func (w *messagesStreamWriter) setNativeMode(n bool) {
-	if w.created || w.finished {
-		return // 翻译已开闸或已提交，绝不切换形态
-	}
-	w.native = n
-}
+// initEvent created 首帧不变式事件：message_start。
+func (w *messagesStreamWriter) initEvent() []byte { return w.enc.Init() }
 
-func (w *messagesStreamWriter) Write(b []byte) (int, error) {
-	if w.native {
-		// 直通：原字节透传并冲刷，与翻译路径逐事件节奏一致
-		n, err := w.ResponseWriter.Write(b)
-		if f, ok := w.ResponseWriter.(http.Flusher); ok {
-			f.Flush()
-		}
-		return n, err
-	}
-	if w.finished {
-		return len(b), nil // message_stop 已写出，吞掉后续 [DONE] 等
-	}
-	w.tail = append(w.tail, b...)
-	for {
-		idx := bytes.Index(w.tail, []byte("\n\n"))
-		if idx < 0 {
-			break
-		}
-		line := strings.TrimPrefix(string(w.tail[:idx]), "data: ")
-		w.tail = w.tail[idx+2:]
-		if err := w.feedFrame(strings.TrimSpace(line)); err != nil {
-			return 0, err
-		}
-	}
-	return len(b), nil
-}
+func (w *messagesStreamWriter) feedEvents(line string) [][]byte { return w.enc.Feed([]byte(line)) }
 
-// feedFrame 处理一帧完整 SSE data：OpenAI chunk 转 Anthropic 事件，[DONE] 转终态两连发。
-func (w *messagesStreamWriter) feedFrame(line string) error {
-	if line == "" {
-		return nil
-	}
-	if line == "[DONE]" {
-		w.complete() // 空内容流：首帧不变式仍须成立
-		return nil
-	}
-	// 流中错误帧：诚实失败，不伪造 message_stop
-	var probe struct {
-		Error *struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if json.Unmarshal([]byte(line), &probe) == nil && probe.Error != nil {
-		msg := probe.Error.Message
-		if msg == "" {
-			msg = "上游流中断,已生成部分可能不完整"
-		}
-		w.ensureCreated() // 防御对称：错误帧先于任何内容帧时仍保证首帧
-		w.emit(appendSSE(w.enc.Failed(msg)))
-		w.finished = true
-		return nil
-	}
-	w.ensureCreated()
-	for _, ev := range w.enc.Feed([]byte(line)) {
-		w.emit(appendSSE(ev))
-	}
-	return nil
-}
+func (w *messagesStreamWriter) failedEvent(msg string) []byte { return w.enc.Failed(msg) }
 
-// ensureCreated 首帧不变式：任意内容或错误帧前必须已发 message_start。
-func (w *messagesStreamWriter) ensureCreated() {
-	if w.created {
-		return
-	}
-	w.emit(appendSSE(w.enc.Init()))
-	w.created = true
-}
-
-// complete 终态两连发：message_delta 加 message_stop，空内容流也保证首帧。
-func (w *messagesStreamWriter) complete() {
-	w.ensureCreated()
-	for _, ev := range w.enc.Complete() {
-		w.emit(appendSSE(ev))
-	}
-	w.finished = true
-}
+func (w *messagesStreamWriter) doneEvents() [][]byte { return w.enc.Complete() }
 
 // finishClean 无终止标记协议的干净收尾：由 streamFinalizer 在上游 StreamCloseDone 关流时触发，
 // 与 [DONE] 同语义，终态两连发后吞掉后续。
@@ -267,22 +157,6 @@ func (w *messagesStreamWriter) finishClean() {
 		return
 	}
 	w.complete()
-}
-
-// finish 委托返回后兜底，直通模式零兜底：上游形态已原样转发，不合成任何事件。
-// ①管道在流开始前失败：writeError 写单行 JSON 信封、无 \n\n 分隔，tail 残留即信封，
-// 改写为 Anthropic error JSON，解析失败宁原样透传，状态码已由 WriteHeader 直写。
-// ②流已开始但上游断流无 [DONE] 收尾：发 error 事件，不伪造 message_stop。
-func (w *messagesStreamWriter) finish() {
-	if w.finished || w.native {
-		return
-	}
-	if !w.created {
-		w.rewriteResidual()
-		return
-	}
-	w.emit(appendSSE(w.enc.Failed("上游流中断,已生成部分可能不完整")))
-	w.finished = true
 }
 
 // rewriteResidual 流未开始时的 tail 残留处理：管道错误信封改写为 Anthropic error JSON，
@@ -317,27 +191,6 @@ func (w *messagesStreamWriter) rewriteResidual() {
 	})
 	_, _ = w.ResponseWriter.Write(append(b, '\n'))
 	w.tail = nil
-}
-
-func (w *messagesStreamWriter) emit(frame []byte) {
-	_, _ = w.ResponseWriter.Write(frame) //nolint:gosec // 帧由适配器按协议编码后透传
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-// Flush 穿透 http.Flusher 探测，trackWriter 与逐事件冲刷契约依赖此方法。
-func (w *messagesStreamWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-// Flush 穿透，非流式场景无人调用，保持接口完整。
-func (w *messagesNonStreamWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
 }
 
 // messagesPipelineErrorTypeOf 管道错误类型映射为 Anthropic 原生错误类型，供流式 finish 改写使用。

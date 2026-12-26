@@ -181,19 +181,7 @@ func (p *Proxy) execEmbedding(w http.ResponseWriter, r *http.Request, upstream *
 // embeddingNon2xx 上游非 2xx：归类并记录可读 message，信封由候选循环统一输出。
 func (p *Proxy) embeddingNon2xx(w http.ResponseWriter, r *http.Request, ad adapter.Adapter,
 	m *meterState, resp *http.Response) (bool, failover.ErrorClass) {
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrBody))
-	class := ad.Classify(resp.StatusCode, b)
-
-	m.creditEvidence = isCreditExhausted(resp.StatusCode, b)
-	m.status, m.class = "error", class
-	if class == failover.ClassRateLimited {
-		m.retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
-	}
-	m.upstreamMsg = upstreamMessage(b, "上游供应商返回错误")
-	p.logger.Warn("embeddings 上游非 2xx",
-		"request_id", loggingRequestID(r.Context()), "status", resp.StatusCode,
-		"error_detail", truncateForLog(b))
-	return true, class
+	return true, p.absorbNon2xx(r, ad, m, resp, readNon2xxBody(resp), false, false)
 }
 
 // readAndRewrite 读全量响应并经适配器改写/抽取 usage。

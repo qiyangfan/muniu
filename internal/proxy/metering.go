@@ -138,8 +138,6 @@ func (p *Proxy) record(r *http.Request, modelAlias, upstream string, cand failov
 	tenantID, apiKeyID := meterIdentity(r)
 	pricing := m.pricingSnapshot(p.pricing, modelAlias)
 
-	UpstreamTotal.Inc(cand.Provider, errorClassOf(m))
-
 	// token 流向序列与落账行同口径，含估算行，reasoning 计入 output 段
 	observeTokens(cand.Provider, modelAlias, usage)
 	// 流式首 token 延迟：仅流式产生过首 token 的请求观测，非流式总延迟已有 RequestDuration
@@ -148,8 +146,6 @@ func (p *Proxy) record(r *http.Request, modelAlias, upstream string, cand failov
 	}
 	p.recordTPM(r, usage)
 
-	RequestsTotal.Inc(modelAlias, m.status)
-	RequestDuration.Observe(float64(total))
 	row := metering.NewRow(metering.RowParams{
 		RequestID:     logging.RequestIDFrom(r.Context()),
 		TenantID:      tenantID,
@@ -176,6 +172,17 @@ func (p *Proxy) record(r *http.Request, modelAlias, upstream string, cand failov
 			"completion_tokens", usage.CompletionTokens, "pricing", pricing,
 			"upstream_error_class", errorClassOf(m), "estimated", row.Estimated, "usage_estimated", estimated)
 	}
+	p.submitMeterRow(cand, modelAlias, m, total, row)
+}
+
+// submitMeterRow 落账公共尾段：指标三连（上游计数、请求计数、总延迟）后投递计量管道。
+// 行构造因 lane 而异（images 成本来自预检价目而非 usage 计价），指标与提交单点共享；
+// total 由调用方传入，保证与行内 TotalMs 同值。
+func (p *Proxy) submitMeterRow(cand failover.Candidate, alias string, m *meterState,
+	total int64, row metering.UsageRow) {
+	UpstreamTotal.Inc(cand.Provider, errorClassOf(m))
+	RequestsTotal.Inc(alias, m.status)
+	RequestDuration.Observe(float64(total))
 	p.pipeline.Submit(row)
 }
 
