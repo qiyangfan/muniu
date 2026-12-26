@@ -13,19 +13,9 @@ import (
 	"github.com/solvela/muniu/internal/store"
 )
 
+// adminsSubArgs 判定是否为 admins 子命令调用并返回其后参数。
 func adminsSubArgs(args []string) ([]string, bool) {
-	for i := 1; i < len(args); i++ {
-		switch {
-		case args[i] == "-c":
-			i++
-		case args[i] == "admins":
-			return args[i+1:], true
-		case strings.HasPrefix(args[i], "-"):
-		default:
-			return nil, false
-		}
-	}
-	return nil, false
+	return subCommandArgs(args, "admins")
 }
 
 func runAdmins(path string, args []string) int {

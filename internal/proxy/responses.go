@@ -7,14 +7,11 @@
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/solvela/muniu/internal/adapter"
@@ -47,14 +44,13 @@ func (p *Proxy) HandlerResponses() http.Handler {
 		if res.Chat != nil {
 			payload = res.Chat.Raw
 		}
-		r2 := withInbound(r.Clone(r.Context()), nat)
-		r2.Body = io.NopCloser(bytes.NewReader(payload))
-		r2.ContentLength = int64(len(payload))
-		r2.Header.Set("Content-Length", strconv.Itoa(len(payload)))
+		r2 := rebuildInboundRequest(r, nat, payload)
 
 		respID := "resp_" + logging.RequestIDFrom(r.Context())
 		if res.Stream {
-			sw := &responsesStreamWriter{ResponseWriter: w, enc: protocol.NewResponsesStreamEncoder(respID, res.Model)}
+			sw := &responsesStreamWriter{enc: protocol.NewResponsesStreamEncoder(respID, res.Model)}
+			sw.ResponseWriter = w
+			sw.sink = sw // 骨架协议钩子回接自身
 			defer sw.finish()
 			p.handleChat(sw, r2)
 			return
@@ -207,39 +203,12 @@ func responsesRejectMessage(code string) string {
 	}
 }
 
-// ---- 非流式：缓冲后 200 成功体改写为 Responses 对象；错误信封原样透传 ----
+// ---- 非流式：骨架承载状态位与缓冲；翻译路径 flush 把 200 成功体改写为 Responses 对象，
+// 错误信封原样透传（bufferErrors=false） ----
 
 type responsesNonStreamWriter struct {
-	http.ResponseWriter
-	respID  string
-	status  int
-	body    bytes.Buffer
-	flushed bool
-	native  bool // 直通模式位：恒等写，升格 400、错误透传、直通响应保真
-}
-
-func (w *responsesNonStreamWriter) setNativeMode(n bool) {
-	if w.flushed {
-		return
-	}
-	w.native = n
-}
-
-func (w *responsesNonStreamWriter) WriteHeader(code int) {
-	w.status = code
-	w.ResponseWriter.WriteHeader(code)
-	w.flushed = true
-}
-
-func (w *responsesNonStreamWriter) Write(b []byte) (int, error) {
-	if w.status == 0 {
-		w.status = http.StatusOK
-		w.ResponseWriter.WriteHeader(http.StatusOK)
-	}
-	if w.native || w.status != http.StatusOK {
-		return w.ResponseWriter.Write(b) // 直通恒等写或错误信封直写，不缓冲
-	}
-	return w.body.Write(b)
+	bufferedNonStreamCore
+	respID string
 }
 
 // flush 在委托返回后执行：翻译路径 200 成功体改写为 Responses 对象，直通恒等写无缓冲。
@@ -254,135 +223,36 @@ func (w *responsesNonStreamWriter) flush() {
 	_, _ = w.ResponseWriter.Write(out)
 }
 
-// ---- 流式：SSE 帧翻译为 Responses 事件，[DONE] 转 completed，流中错误帧转 failed ----
+// ---- 流式：骨架承载直通位、分帧泵与首帧不变式；协议差异经 sink 注入，[DONE] 转 completed ----
 
 type responsesStreamWriter struct {
-	http.ResponseWriter
-	enc      *protocol.ResponsesStreamEncoder
-	created  bool
-	finished bool
-	native   bool   // 直通模式位：恒等透传上游原字节，零事件翻译
-	tail     []byte // 半帧残留：SSE 以 \n\n 分隔，Write 边界不保证对齐
+	sseStreamCore
+	enc *protocol.ResponsesStreamEncoder
 }
 
-func (w *responsesStreamWriter) setNativeMode(n bool) {
-	if w.created || w.finished {
-		return // 翻译已开闸或已提交，绝不切换形态
-	}
-	w.native = n
-}
+// initEvent created 首帧不变式事件：response.created。
+func (w *responsesStreamWriter) initEvent() []byte { return w.enc.Init() }
 
-func (w *responsesStreamWriter) Write(b []byte) (int, error) {
-	if w.native {
-		n, err := w.ResponseWriter.Write(b)
-		if f, ok := w.ResponseWriter.(http.Flusher); ok {
-			f.Flush()
-		}
-		return n, err
-	}
-	if w.finished {
-		return len(b), nil // completed 已写出，吞掉后续 [DONE] 等
-	}
-	w.tail = append(w.tail, b...)
-	for {
-		idx := bytes.Index(w.tail, []byte("\n\n"))
-		if idx < 0 {
-			break
-		}
-		line := strings.TrimPrefix(string(w.tail[:idx]), "data: ")
-		w.tail = w.tail[idx+2:]
-		if err := w.feedFrame(strings.TrimSpace(line)); err != nil {
-			return 0, err
-		}
-	}
-	return len(b), nil
-}
+func (w *responsesStreamWriter) feedEvents(line string) [][]byte { return w.enc.Feed([]byte(line)) }
 
-// feedFrame 处理一帧完整 SSE data：OpenAI chunk 转 Responses 事件，[DONE] 转 completed。
-func (w *responsesStreamWriter) feedFrame(line string) error {
-	if line == "" {
-		return nil
-	}
-	if line == "[DONE]" {
-		if !w.created { // 空内容流无任何内容帧，created 首帧不变式仍须成立
-			w.emit(appendSSE(w.enc.Init()))
-			w.created = true
-		}
-		w.emit(appendSSE(w.enc.Complete()))
-		w.finished = true
-		return nil
-	}
-	// 流中错误帧：诚实失败，不伪造 completed
-	var probe struct {
-		Error *struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if json.Unmarshal([]byte(line), &probe) == nil && probe.Error != nil {
-		msg := probe.Error.Message
-		if msg == "" {
-			msg = "上游流中断,已生成部分可能不完整"
-		}
-		if !w.created { // 防御对称：错误帧先于任何内容帧时仍保证 created 首帧
-			w.emit(appendSSE(w.enc.Init()))
-			w.created = true
-		}
-		w.emit(appendSSE(w.enc.Failed(msg)))
-		w.finished = true
-		return nil
-	}
-	if !w.created {
-		w.emit(appendSSE(w.enc.Init()))
-		w.created = true
-	}
-	for _, ev := range w.enc.Feed([]byte(line)) {
-		w.emit(appendSSE(ev))
-	}
-	return nil
-}
+func (w *responsesStreamWriter) failedEvent(msg string) []byte { return w.enc.Failed(msg) }
 
-// finish 处理上游未正常结束的情况：未开始响应时转发错误信封，流中断时返回 response.failed。
-func (w *responsesStreamWriter) finish() {
-	if w.finished || w.native {
-		return // 直通：上游形态已原样转发，不合成任何事件
-	}
-	if !w.created {
-		if len(w.tail) > 0 {
-			_, _ = w.ResponseWriter.Write(w.tail)
-			w.tail = nil
-		}
-		return
-	}
-	w.emit(appendSSE(w.enc.Failed("上游流中断,已生成部分可能不完整")))
-	w.finished = true
-}
+func (w *responsesStreamWriter) doneEvents() [][]byte { return [][]byte{w.enc.Complete()} }
 
-func (w *responsesStreamWriter) emit(frame []byte) {
-	_, _ = w.ResponseWriter.Write(frame) //nolint:gosec // 帧由适配器按协议编码后透传
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
+// rewriteResidual 流未开始时的 tail 残留处理：管道错误信封原样透传，状态码已由
+// 管道 WriteHeader 写出，不可重复，此处仅透传 body。
+func (w *responsesStreamWriter) rewriteResidual() {
+	if len(w.tail) > 0 {
+		_, _ = w.ResponseWriter.Write(w.tail)
+		w.tail = nil
 	}
 }
 
 // appendSSE 事件对象转 SSE 帧，加 data: 前缀与空行。
 func appendSSE(event []byte) []byte {
 	out := make([]byte, 0, len(event)+8)
-	out = append(out, "data: "...)
+	out = append(out, sseDataPrefix...)
 	out = append(out, event...)
 	out = append(out, '\n', '\n')
 	return out
-}
-
-// Flush 穿透 http.Flusher 探测，trackWriter 与逐事件冲刷契约依赖此方法。
-func (w *responsesStreamWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-// Flush 穿透，非流式场景无人调用，保持接口完整。
-func (w *responsesNonStreamWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
 }

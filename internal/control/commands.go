@@ -33,6 +33,17 @@ const (
 	maxParamsBytes = 64 << 10
 )
 
+// 命令台账状态机词表：单源在 store.CommandStatus*(落库 status 列同源,store 是被依赖方),
+// 此处别名维持包内既有引用面;台账写入与执行器判定共用,不允许字面量散布。
+const (
+	// CommandStatusPending 已认领待执行（中断残留可恢复）。
+	CommandStatusPending = store.CommandStatusPending
+	// CommandStatusAcked 执行成功终态。
+	CommandStatusAcked = store.CommandStatusAcked
+	// CommandStatusFailed 执行失败终态。
+	CommandStatusFailed = store.CommandStatusFailed
+)
+
 // CommandView 命令台账对外视图（控制台）。
 type CommandView struct {
 	ID                  string          `json:"id"`
@@ -149,7 +160,7 @@ func (e *CommandExecutor) handle(ctx context.Context, cmd WireCommand) {
 	existing, err := store.GetControlCommand(ctx, e.DB, cmd.ID)
 	switch {
 	case err == nil:
-		if existing.Status == "acked" || existing.Status == "failed" {
+		if existing.Status == CommandStatusAcked || existing.Status == CommandStatusFailed {
 			_ = e.ack(ctx, cmd.ID, existing.Status, existing.Result, "")
 			return
 		}
@@ -178,7 +189,7 @@ func (e *CommandExecutor) handle(ctx context.Context, cmd WireCommand) {
 func (e *CommandExecutor) insertPending(ctx context.Context, cmd WireCommand) bool {
 	row := store.ControlCommandRow{
 		ID: cmd.ID, Action: cmd.Action, ActionSchemaVersion: cmd.ActionSchemaVersion,
-		Params: string(cmd.Params), Source: "control", Status: "pending",
+		Params: string(cmd.Params), Source: "control", Status: CommandStatusPending,
 		IdempotencyKey: cmd.ID, Actor: cmd.Actor, Reason: cmd.Reason,
 		CreatedAt: e.nowRFC(),
 	}
@@ -212,7 +223,7 @@ func (e *CommandExecutor) retryAck(ctx context.Context, id, status, result, errM
 // ack 回执控制面；X-01 只接受 status/result/error。
 func (e *CommandExecutor) ack(ctx context.Context, id, status, result, errMsg string) error {
 	wireStatus := "FAILED"
-	if status == "acked" {
+	if status == CommandStatusAcked {
 		wireStatus = "SUCCEEDED"
 	}
 	body := map[string]any{"status": wireStatus}
@@ -234,32 +245,32 @@ func (e *CommandExecutor) ack(ctx context.Context, id, status, result, errMsg st
 func (e *CommandExecutor) execute(ctx context.Context, action string, version int64,
 	params json.RawMessage) (status, result, errMsg string) {
 	if version != actionSchemaVersion {
-		return "failed", "", fmt.Sprintf("不支持的 action_schema_version %d", version)
+		return CommandStatusFailed, "", fmt.Sprintf("不支持的 action_schema_version %d", version)
 	}
 	if len(params) > maxParamsBytes {
-		return "failed", "", "参数过大"
+		return CommandStatusFailed, "", "参数过大"
 	}
 	purge, err := parsePurgeParams(action, params)
 	if err != nil {
-		return "failed", "", err.Error()
+		return CommandStatusFailed, "", err.Error()
 	}
 	if e.Targets == nil {
-		return "failed", "", "执行目标未装配"
+		return CommandStatusFailed, "", "执行目标未装配"
 	}
 	switch action {
 	case cachePurgeAction:
 		n, err := e.Targets.PurgeCache(ctx, purge.tenant, purge.all)
 		if err != nil {
-			return "failed", "", err.Error()
+			return CommandStatusFailed, "", err.Error()
 		}
-		return "acked", fmt.Sprintf("purged=%d", n), ""
+		return CommandStatusAcked, fmt.Sprintf("purged=%d", n), ""
 	case topologyReloadAction:
 		if err := e.Targets.ReloadTopology(ctx); err != nil {
-			return "failed", "", err.Error()
+			return CommandStatusFailed, "", err.Error()
 		}
-		return "acked", "topology reloaded", ""
+		return CommandStatusAcked, "topology reloaded", ""
 	default:
-		return "failed", "", "未注册的 action"
+		return CommandStatusFailed, "", "未注册的 action"
 	}
 }
 
@@ -323,7 +334,7 @@ func (e *CommandExecutor) ExecuteLocal(ctx context.Context, actor, reason, actio
 	params json.RawMessage) (CommandView, error) {
 	id := uuid.NewV7().String()
 	status, result, errMsg := e.execute(ctx, action, actionSchemaVersion, params)
-	if errMsg == "" && status == "failed" {
+	if errMsg == "" && status == CommandStatusFailed {
 		errMsg = result
 	}
 	row := store.ControlCommandRow{
@@ -335,7 +346,7 @@ func (e *CommandExecutor) ExecuteLocal(ctx context.Context, actor, reason, actio
 		return CommandView{}, err
 	}
 	view := viewOf(row)
-	if status != "acked" {
+	if status != CommandStatusAcked {
 		return view, fmt.Errorf("命令执行失败: %s", errMsg)
 	}
 	return view, nil
@@ -387,7 +398,7 @@ func (e *CommandExecutor) nowRFC() string {
 
 // ledgerResult 失败行以错误原因落 result，控制台才看得到失败原因。
 func ledgerResult(status, result, errMsg string) string {
-	if status == "failed" && result == "" {
+	if status == CommandStatusFailed && result == "" {
 		return errMsg
 	}
 	return result

@@ -3,8 +3,11 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
+	"strconv"
 
 	"github.com/solvela/muniu/internal/adapter"
 	"github.com/solvela/muniu/internal/config"
@@ -31,6 +34,17 @@ type inboundKey struct{}
 // withInbound 把原生上下文挂上请求，即 clone 后的 r2。
 func withInbound(r *http.Request, n *inboundNative) *http.Request {
 	return r.WithContext(context.WithValue(r.Context(), inboundKey{}, n))
+}
+
+// rebuildInboundRequest 翻译成功后重建入站请求体：clone 原请求、挂原生上下文，
+// Body/ContentLength/Content-Length 头三者配对替换为 canonical payload。
+// 三条原生入站 handler 曾各复制这四行，漏配对一项即长度不匹配类错误，收敛为单点。
+func rebuildInboundRequest(r *http.Request, nat *inboundNative, payload []byte) *http.Request {
+	r2 := withInbound(r.Clone(r.Context()), nat)
+	r2.Body = io.NopCloser(bytes.NewReader(payload))
+	r2.ContentLength = int64(len(payload))
+	r2.Header.Set("Content-Length", strconv.Itoa(len(payload)))
+	return r2
 }
 
 // inboundFrom 取原生上下文；chat 入站返回 nil。

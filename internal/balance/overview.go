@@ -5,6 +5,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/solvela/muniu/internal/metering"
 	"github.com/solvela/muniu/internal/store"
 )
 
@@ -107,7 +108,7 @@ func (s *Service) overviewOf(ctx context.Context, name string, binding ChannelBi
 		Keys:       []KeyOverview{}, Alerts: []AlertOverview{},
 	}
 	if binding.BelowCredits != nil {
-		po.Below = FormatCredits(*binding.BelowCredits)
+		po.Below = metering.FormatPrice(*binding.BelowCredits)
 	}
 	est, keys := s.observe(ctx, name, now)
 	po.Currency = est.PrimaryCurrency
@@ -116,7 +117,7 @@ func (s *Service) overviewOf(ctx context.Context, name string, binding ChannelBi
 	po.RemainingHours = est.RemainingHours
 	po.EstimateReason = est.Reason
 	if est.MinEffective != nil {
-		v := FormatCredits(*est.MinEffective)
+		v := metering.FormatPrice(*est.MinEffective)
 		po.MinEffective = &v
 	}
 	rows := rowsBy[name]
@@ -162,10 +163,10 @@ func keyOverviewOf(k KeyBalance, row store.BalanceSnapshot) KeyOverview {
 		LastError:           row.LastError,
 	}
 	if k.Credits != nil {
-		snap := FormatCredits(*k.Credits)
+		snap := metering.FormatPrice(*k.Credits)
 		kov.Snapshot = &snap
 		eff := *k.Credits - k.SpendCredits
-		v := FormatCredits(eff)
+		v := metering.FormatPrice(eff)
 		kov.Balance = &v
 	}
 	return kov

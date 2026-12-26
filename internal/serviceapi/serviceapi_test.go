@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/solvela/muniu/internal/control"
 )
 
 const readToken = "read-token-0123456789abcdef"
@@ -149,5 +151,13 @@ func TestServiceAPI_投影错误与未装配(t *testing.T) {
 	h2.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("未装配投影应 404: %d", rec.Code)
+	}
+}
+
+// TestServiceIDMatchesControl 双源同值断言：serviceapi 与 control 各自持一份 "muniu"
+// （serviceapi 不 import control），改名必须同步，漂移即投影 source 与控制面注册身份分叉。
+func TestServiceIDMatchesControl(t *testing.T) {
+	if ServiceID != control.ServiceID {
+		t.Fatalf("serviceapi.ServiceID(%q) 与 control.ServiceID(%q) 漂移，两处必须同步改名", ServiceID, control.ServiceID)
 	}
 }

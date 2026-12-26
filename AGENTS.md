@@ -66,7 +66,8 @@ make hooks                     # 安装提交期钩子(凭据/文件卫生/提�
 ```
 cmd/muniu/        入口(装配,禁止业务逻辑)      cmd/tokenctl/   Phase 0 学习用 CLI
 internal/         全部私有包(config/protocol/proxy/adapter/keypool/failover/
-                  ratelimit/metering/semantic/store/auth/tenant/logging/testkit)
+                  ratelimit/metering/semantic/store/auth/admin/quota/balance/
+                  control/health/logging/testkit 等,以 internal/ 实际目录为准)
 conformance/      国产协议 fixture 测试集(独立资产,adapter 测试消费)
 docs/             ROADMAP/design/adr/plans/conventions
 muniu.example.yaml 配置样例(真实 muniu.yaml 已 gitignore)

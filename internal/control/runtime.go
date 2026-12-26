@@ -45,8 +45,10 @@ type Runtime struct {
 	registrar *Registrar
 	commands  *CommandExecutor
 
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	done      chan struct{} // Close 时关闭:全部后台循环退出(含预算超时兜底)
+	closeOnce sync.Once     // Close 幂等(重复调用安全)
 }
 
 // NewRuntime 构造；Applier 必填。
@@ -71,7 +73,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	reg.Audit = opts.RegistrationAudit
 	cmd := NewCommandExecutor(opts.DB, opts.Client, opts.InstanceID, opts.Targets, opts.Audit,
 		opts.CommandInterval, opts.Logger)
-	return &Runtime{opts: opts, snapshot: snap, registrar: reg, commands: cmd}, nil
+	return &Runtime{opts: opts, snapshot: snap, registrar: reg, commands: cmd, done: make(chan struct{})}, nil
 }
 
 // LoadLastKnown 启动时应用本地快照；失败不阻塞启动（安全类由配额/吊销检查 fail-closed）。
@@ -88,7 +90,7 @@ func NewLocalRuntime(db *sql.DB, instanceID string, targets CommandTargets, logg
 	return &Runtime{opts: RuntimeOptions{
 		ServiceID: ServiceID, InstanceID: instanceID, Version: "local", StartedAt: time.Now(),
 		DB: db, Logger: logger,
-	}, commands: cmd}
+	}, commands: cmd, done: make(chan struct{})}
 }
 
 // Start 启动后台循环；managed 三个循环，standalone 无网络循环。
@@ -109,12 +111,33 @@ func (r *Runtime) Start(ctx context.Context) {
 	}
 }
 
-// Close 停止后台循环并等待退出；重复调用安全。
+// closeBudget 优雅退出预算,与 server.shutdownBudget 同族口径:后台循环卡死时
+// Close 不无限阻塞进程退出,超时 Warn 后继续(残留 goroutine 随进程终止回收)。
+const closeBudget = 15 * time.Second
+
+// Close 停止后台循环并等待退出(预算内等待,超时 Warn 继续退出);重复调用安全;nil 安全。
 func (r *Runtime) Close() {
-	if r.cancel != nil {
-		r.cancel()
+	if r == nil || r.done == nil {
+		return // nil/零值 Runtime(未构造)无循环可停
 	}
-	r.wg.Wait()
+	r.closeOnce.Do(func() {
+		if r.cancel != nil {
+			r.cancel()
+		}
+		go func() {
+			r.wg.Wait()
+			close(r.done)
+		}()
+	})
+	select {
+	case <-r.done:
+	case <-time.After(closeBudget):
+		log := r.opts.Logger
+		if log == nil {
+			log = slog.Default()
+		}
+		log.Warn("控制面后台循环停止超时,继续退出", "budget", closeBudget.String())
+	}
 }
 
 // SnapshotStatus 快照状态；standalone 返回未就绪空态。
@@ -152,7 +175,7 @@ func (r *Runtime) Commands(ctx context.Context, limit int) ([]CommandView, error
 // CommandStats 台账状态计数。
 func (r *Runtime) CommandStats(ctx context.Context) (map[string]int64, error) {
 	if r.opts.DB == nil {
-		return map[string]int64{"pending": 0, "acked": 0, "failed": 0}, nil
+		return map[string]int64{CommandStatusPending: 0, CommandStatusAcked: 0, CommandStatusFailed: 0}, nil
 	}
 	return store.CountControlCommandsByStatus(ctx, r.opts.DB)
 }

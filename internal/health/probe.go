@@ -89,8 +89,9 @@ func (m *Manager) nextProbeKey(name string, keys []ChannelKey) string {
 		return ""
 	}
 	m.mu.Lock()
-	i := m.probeIdx[name] % len(keys)
-	m.probeIdx[name] = (i + 1) % len(keys)
+	cs := m.channelOf(name)
+	i := cs.probeIdx % len(keys)
+	cs.probeIdx = (i + 1) % len(keys)
 	m.mu.Unlock()
 	k := keys[i]
 	if k.Value == "" {
@@ -132,18 +133,10 @@ func setProbeAuth(h http.Header, spec probeSpec, auth, key string) {
 	case probeAuthGemini:
 		h.Set("x-goog-api-key", key)
 	case probeAuthAnthropic:
-		// 三态与数据面 bridge.applyAuth 同语义(oauth-subscription-lane):oauth 渠道若缺
-		// 此分支,缺省全开的免费探针会以 x-api-key 发订阅 access token → 连续 401 → 健康面
+		// 三态鉴权与 anthropic-version 均委托 adapter 单源。历史教训:探针曾手抄此逻辑
+		// 且缺 oauth 分支,免费探针以 x-api-key 发订阅 access token → 连续 401 → 健康面
 		// 误熔断可用渠道,且畸形凭据外呼构成保号风险(评审域三 P1)。
-		switch auth {
-		case adapter.AuthOAuth:
-			h.Set("Authorization", "Bearer "+key)
-			h.Set("anthropic-beta", adapter.AuthOAuthBetaHeader)
-		case adapter.AuthBearer:
-			h.Set("Authorization", "Bearer "+key)
-		default:
-			h.Set("x-api-key", key)
-		}
+		adapter.AnthropicAuthHeaders(h, auth, key)
 		h.Set("anthropic-version", "2023-06-01")
 	default:
 		h.Set("Authorization", "Bearer "+key)

@@ -55,7 +55,7 @@ func buildPricingTables(ctx context.Context,
 func pricingTableFromRecord(
 	r store.PricingRecord, settlement string, fxCnyPerUsdMilli int64,
 ) (*metering.PricingTable, error) {
-	if r.Currency != "CNY" && r.Currency != "USD" {
+	if !metering.ValidCurrency(r.Currency) {
 		return nil, fmt.Errorf("pricing[%s] currency 非法 %q", r.Alias, r.Currency)
 	}
 	// 按汇率将原报价换算为本位币，保证配额汇总使用同一币种。

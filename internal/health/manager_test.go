@@ -161,6 +161,29 @@ func TestManager_移除渠道状态过期清理(t *testing.T) {
 	})
 }
 
+// TestManager_移除别名状态过期清理 热替换移除的别名,换道率窗口与触发态须随 GC 整体消失
+// (别名键空间与渠道名不同源,旧实现只清渠道侧,别名视图残留幽灵条目)。
+func TestManager_移除别名状态过期清理(t *testing.T) {
+	m := NewManager(context.Background(), Options{
+		Interval: 20 * time.Millisecond, Timeout: time.Second,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Sources: func() map[string]Channel {
+			return map[string]Channel{}
+		},
+	})
+	m.Start()
+	defer m.Close()
+	m.AliasRequest("m1") // 触达建态
+	waitFor(t, func() bool {
+		_, aliases := m.Snapshot()
+		return len(aliases) == 1
+	})
+	waitFor(t, func() bool {
+		_, aliases := m.Snapshot()
+		return len(aliases) == 0 // 信号断流超 10×Interval,别名窗口应被 GC
+	})
+}
+
 // TestManager_渠道出站client注入 声明代理渠道的探针必须经装配注入的 client 出站
 // (标记头可证)——渠道代理覆盖探针面,与推理出站同口径;代理不可达计入探针失败计数。
 func TestManager_渠道出站client注入(t *testing.T) {
@@ -244,7 +267,7 @@ func TestManager_oauth渠道探针三态头(t *testing.T) {
 func TestManager_半开并发名额(t *testing.T) {
 	m := NewManager(context.Background(), Options{HalfOpenMaxInflight: 1})
 	m.mu.Lock()
-	m.states["p"] = &ProviderState{Provider: "p", Phase: PhaseHalfOpen}
+	m.channels["p"] = &channelState{st: &ProviderState{Provider: "p", Phase: PhaseHalfOpen}}
 	m.mu.Unlock()
 	if !m.TrialAcquire("p") {
 		t.Fatal("首个试探应放行")

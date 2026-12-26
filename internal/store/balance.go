@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/solvela/muniu/internal/obskit"
 )
 
 // ruleKeyCliffPrefix 逐 key 骤降规则键前缀(与 balance 包 RuleKeyCliffPrefix 同形态;
@@ -60,8 +62,9 @@ type AlertState struct {
 }
 
 // balanceTime 列存储形态:秒级 RFC3339 UTC,与 usage_logs.created_at 同形态,
-// 字符串序比较成立;截断到秒避免亚秒精度破坏字典序 chronological 语义。
-func balanceTime(t time.Time) string { return t.UTC().Truncate(time.Second).Format(time.RFC3339) }
+// 字符串序比较成立;截断到秒避免亚秒精度破坏字典序 chronological 语义;
+// 实现单源 obskit.RFC3339。
+func balanceTime(t time.Time) string { return obskit.RFC3339(t) }
 
 func parseBalanceTime(s string) (time.Time, error) {
 	return time.Parse(time.RFC3339, s)

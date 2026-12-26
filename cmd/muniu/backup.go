@@ -29,31 +29,24 @@ const backupUsage = `muniu backup —— standalone 状态备份与恢复
   现场,恢复后复校验,不符自动回滚)。
 `
 
-// backupSubArgs 判定是否为 backup/restore 子命令调用并返回其后参数，
-// 容忍 -c <path> 出现在子命令前的任意位置。
+// backupSubArgs 判定是否为 backup/restore 子命令调用并返回其后参数。
 func backupSubArgs(args []string) ([]string, bool) {
-	for i := 1; i < len(args); i++ {
-		switch {
-		case args[i] == "-c":
-			i++
-		case args[i] == "backup" || args[i] == "restore":
-			return args[i:], true
-		case strings.HasPrefix(args[i], "-"):
-		default:
-			return nil, false
-		}
-	}
-	return nil, false
+	return subCommandArgs(args, "backup", "restore")
 }
 
 // runBackup 加载配置并执行 backup/restore 子命令，返回进程退出码。
+// subCommandArgs 已剥去子命令词，此处按需重组出 backupMain 期望的「子命令打头」形状。
 func runBackup(flagConf string, args []string) int {
 	cfg, err := config.Load(flagConf)
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "muniu: %v\n", err)
 		return 1
 	}
-	return backupMain(cfg, args, os.Stdout, os.Stderr)
+	_, ok := backupSubArgs(os.Args)
+	if !ok || len(args) == 0 {
+		return backupMain(cfg, args, os.Stdout, os.Stderr)
+	}
+	return backupMain(cfg, append([]string{args[0]}, args...), os.Stdout, os.Stderr)
 }
 
 func backupMain(cfg *config.Config, args []string, stdout, stderr io.Writer) int {

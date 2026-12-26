@@ -237,7 +237,7 @@ func parsePricingCredits(v PricingView) ([4]int64, error) {
 // normalizePricingCurrency 归一报价币种并校验取值域。
 func normalizePricingCurrency(s string) (string, error) {
 	cur := strings.ToUpper(s)
-	if cur != "CNY" && cur != "USD" {
+	if !metering.ValidCurrency(cur) {
 		return "", fmt.Errorf("currency 须为 CNY|USD")
 	}
 	return cur, nil

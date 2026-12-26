@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-25
+goal: 净删 363 行,make check 全绿
+skip_specs: true

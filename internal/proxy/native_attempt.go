@@ -159,22 +159,7 @@ type nativeStreamState struct {
 // nativeNon2xx 直通路径的非 2xx：归类并暂存原样错误体，不换道类由循环透传。
 func (p *Proxy) nativeNon2xx(w http.ResponseWriter, r *http.Request, ad adapter.Adapter,
 	m *meterState, resp *http.Response) (bool, failover.ErrorClass) {
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrBody))
-	class := ad.Classify(resp.StatusCode, b)
-	m.creditEvidence = isCreditExhausted(resp.StatusCode, b)
-	m.status, m.class = "error", class
-	if class == failover.ClassRateLimited {
-		m.retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
-	}
-	m.upstreamBody, m.upstreamStatus = b, resp.StatusCode
-	m.upstreamCT = resp.Header.Get("Content-Type")
-	m.upstreamMsg = upstreamMessage(b, "上游供应商返回错误")
-	p.logger.Warn("上游非 2xx",
-		"request_id", loggingRequestID(r.Context()),
-		"status", resp.StatusCode,
-		"error_detail", truncateForLog(b),
-	)
-	return true, class
+	return true, p.absorbNon2xx(r, ad, m, resp, readNon2xxBody(resp), true, false)
 }
 
 // nativeStreamStep 处理单个读帧事件；done=false 表示继续 select 下一事件。

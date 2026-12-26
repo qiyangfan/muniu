@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/solvela/muniu/internal/obskit"
 )
 
 // captureVolc 假火山账务端点:捕获鉴权相关头,返回可断言的存根。
@@ -49,7 +51,7 @@ func TestVolcBSS_签名链对拍与余额解析(t *testing.T) {
 	if !strings.HasPrefix(cap.xDate, "20") || len(cap.xDate) != 16 || !strings.HasSuffix(cap.xDate, "Z") {
 		t.Fatalf("X-Date 形态失真: %q", cap.xDate)
 	}
-	if cap.sha != hexSha256("") {
+	if cap.sha != obskit.HexSha256("") {
 		t.Fatalf("payload 哈希应为空体摘要: %q", cap.sha)
 	}
 	canonicalQuery := "Action=QueryBalanceAcct&Version=2022-01-01"
@@ -61,12 +63,12 @@ func TestVolcBSS_签名链对拍与余额解析(t *testing.T) {
 	signedHeaders := "content-type;host;x-content-sha256;x-date"
 	canonicalRequest := strings.Join([]string{"GET", "/", canonicalQuery, canonicalHeaders, signedHeaders, cap.sha}, "\n")
 	scope := cap.xDate[:8] + "/" + volcRegion + "/" + volcService + "/request"
-	stringToSign := strings.Join([]string{"HMAC-SHA256", cap.xDate, scope, hexSha256(canonicalRequest)}, "\n")
-	key := hmacSHA256([]byte(sk), cap.xDate[:8])
-	key = hmacSHA256(key, volcRegion)
-	key = hmacSHA256(key, volcService)
-	key = hmacSHA256(key, "request")
-	wantSig := hex.EncodeToString(hmacSHA256(key, stringToSign))
+	stringToSign := strings.Join([]string{"HMAC-SHA256", cap.xDate, scope, obskit.HexSha256(canonicalRequest)}, "\n")
+	key := obskit.HMACSHA256([]byte(sk), cap.xDate[:8])
+	key = obskit.HMACSHA256(key, volcRegion)
+	key = obskit.HMACSHA256(key, volcService)
+	key = obskit.HMACSHA256(key, "request")
+	wantSig := hex.EncodeToString(obskit.HMACSHA256(key, stringToSign))
 	if !strings.Contains(cap.auth, "HMAC-SHA256 Credential="+ak+"/"+scope) ||
 		!strings.Contains(cap.auth, "SignedHeaders="+signedHeaders) ||
 		!strings.Contains(cap.auth, "Signature="+wantSig) {

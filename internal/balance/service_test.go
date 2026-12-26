@@ -352,9 +352,22 @@ func TestOverview_字段形态与降级文案(t *testing.T) {
 	seedUsage(t, env, "ch", 7, 10_000_000_000)
 	env.start()
 	_ = env.svc.RecordManual(context.Background(), "ch", "30", "CNY")
+	// 等待条件与下方断言同口径(firing 计数达标):告警状态逐规则独立落库无事务,
+	// 等「表非空」会读到写了一半的中间态(CI shuffle 下踩中过)。
 	waitFor(t, "评估完成", func() bool {
-		states, _ := store.ListAlertStates(context.Background(), env.db, "ch")
-		return len(states) > 0
+		for _, p := range env.svc.Overview(context.Background()) {
+			if p.Provider != "ch" {
+				continue
+			}
+			firing := 0
+			for _, a := range p.Alerts {
+				if a.Firing {
+					firing++
+				}
+			}
+			return firing == 4
+		}
+		return false
 	})
 	ov := env.svc.Overview(context.Background())
 	if len(ov) != 1 {

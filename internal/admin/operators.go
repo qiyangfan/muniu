@@ -35,6 +35,19 @@ type Actor struct {
 	TenantIDs []string `json:"tenant_ids"`
 }
 
+// 作用域取值单源在 store.ScopeGlobal/ScopeTenant(与落库 scope 列同源);此处别名维持
+// 包内既有引用面。范围判定一律走 IsGlobal/isTenant,禁止散落字面量比较。
+const (
+	ScopeGlobal = store.ScopeGlobal
+	ScopeTenant = store.ScopeTenant
+)
+
+// IsGlobal GLOBAL 作用域判定:跨包与处理器统一入口,替代 9 处字面量比较。
+func (a Actor) IsGlobal() bool { return a.Scope == ScopeGlobal }
+
+// IsTenant TENANT 作用域判定:与 IsGlobal 成对,包内范围判定同样经此,不留字面量。
+func (a Actor) IsTenant() bool { return a.Scope == ScopeTenant }
+
 // AuthorizeScope 管理面范围判定的唯一决策函数:auth(audit(scope(mux))) 的路由级
 // 准入与处理器内的资源级判定都经此。未知范围、空绑定与 global-only 对 scoped
 // 主体一律拒绝(失败关闭);列表类路由(resourceTenant 为空)放行后由处理器按绑定集过滤。
@@ -42,10 +55,10 @@ func AuthorizeScope(actor Actor, class routeClass, resourceTenant string) bool {
 	if class == routeExempt {
 		return true
 	}
-	if actor.Scope == "GLOBAL" {
+	if actor.IsGlobal() {
 		return true
 	}
-	if actor.Scope != "TENANT" || len(actor.TenantIDs) == 0 {
+	if !actor.IsTenant() || len(actor.TenantIDs) == 0 {
 		return false
 	}
 	if class != routeTenantScoped {
@@ -101,7 +114,7 @@ func resolveActor(d Deps, w http.ResponseWriter, r *http.Request) (Actor, bool) 
 	}
 	if actor.Kind == "" && d.Token != "" &&
 		secureEqual(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), d.Token) {
-		actor = Actor{Kind: "token", Name: "management-token", Scope: "GLOBAL", TenantIDs: []string{}}
+		actor = Actor{Kind: "token", Name: "management-token", Scope: ScopeGlobal, TenantIDs: []string{}}
 	}
 	if actor.Kind == "" {
 		d.Logger.Warn("管理面鉴权失败", "request_id", logging.RequestIDFrom(r.Context()))
@@ -172,9 +185,9 @@ func markScopeDenied(r *http.Request, reason, target string) {
 func denyScope(w http.ResponseWriter, r *http.Request, actor Actor, class routeClass) {
 	reason := "scope_denied"
 	switch {
-	case actor.Scope != "GLOBAL" && actor.Scope != "TENANT":
+	case actor.Scope != ScopeGlobal && actor.Scope != ScopeTenant:
 		reason = "scope_unknown"
-	case actor.Scope == "TENANT" && len(actor.TenantIDs) == 0:
+	case actor.IsTenant() && len(actor.TenantIDs) == 0:
 		reason = "scope_unbound"
 	case class != routeTenantScoped:
 		reason = "scope_global_only"

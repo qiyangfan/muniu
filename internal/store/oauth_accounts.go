@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/solvela/muniu/internal/obskit"
 )
 
 // OAuth 账号状态值域:active 可调度;auth_failed 终态(刷新被拒,重新授权恢复)。
@@ -38,7 +40,8 @@ var ErrOAuthAccountNotFound = errors.New("store: oauth 账号不存在")
 // 防磁盘满等故障误报为「已存在」)。
 var ErrOAuthAccountExists = errors.New("store: oauth 账号已存在")
 
-func oauthTime(t time.Time) string { return t.UTC().Truncate(time.Second).Format(time.RFC3339) }
+// oauthTime OAuth 账户时刻序列化(RFC3339 UTC 秒级截断);实现单源 obskit.RFC3339。
+func oauthTime(t time.Time) string { return obskit.RFC3339(t) }
 
 func scanOAuthAccount(row interface{ Scan(...any) error }) (OAuthAccountRow, error) {
 	var r OAuthAccountRow

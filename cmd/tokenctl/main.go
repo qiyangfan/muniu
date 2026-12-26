@@ -50,9 +50,9 @@ func usage() {
 // currencySymbol 返回常见币种的符号；未识别时返回币种代码。
 func currencySymbol(code string) string {
 	switch strings.ToUpper(code) {
-	case "CNY":
+	case metering.SettlementCNY:
 		return "¥"
-	case "USD":
+	case metering.SettlementUSD:
 		return "$"
 	default:
 		return code + " "
@@ -66,7 +66,7 @@ func formatCredits(credits int64) string {
 
 func runCost(args []string) {
 	fs := flag.NewFlagSet("cost", flag.ExitOnError)
-	currency := fs.String("currency", "CNY", "币种代码(CNY/USD 等,决定展示符号)")
+	currency := fs.String("currency", metering.DefaultSettlement, "币种代码(CNY/USD 等,决定展示符号)")
 	inPrice := fs.String("in-price", "", "输入价(元/百万Token,十进制字串,如 2.00)")
 	outPrice := fs.String("out-price", "", "输出价(元/百万Token,十进制字串,如 8.00)")
 	inTokens := fs.Int64("in", 0, "输入 token 数")

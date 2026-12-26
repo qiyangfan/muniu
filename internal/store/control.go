@@ -367,7 +367,7 @@ func CountControlCommandsByStatus(ctx context.Context, db *sql.DB) (map[string]i
 		return map[string]int64{}, fmt.Errorf("store: 统计运行时命令: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
-	out := map[string]int64{"pending": 0, "acked": 0, "failed": 0}
+	out := map[string]int64{CommandStatusPending: 0, CommandStatusAcked: 0, CommandStatusFailed: 0}
 	for rows.Next() {
 		var status string
 		var n int64
