@@ -17,6 +17,8 @@ import (
 )
 
 // ServiceID 本服务在只读投影中的稳定标识。
+// 与 control.ServiceID("muniu") 同值双源：serviceapi 不 import control（只读投影层
+// 不携带控制面依赖），两处任一改名必须同步，见 serviceapi_test 的同值断言。
 const ServiceID = "muniu"
 
 // TokenVerifier Keycloak 服务令牌校验器；实现见 internal/oidc.ServiceVerifier。
@@ -44,10 +46,7 @@ func New(d Deps) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ok, reason := d.authorize(r); !ok {
 			d.Logger.Debug("服务只读 API 认证失败", "reason", reason)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			_ = json.NewEncoder(w).Encode(protocol.NewErrorEnvelope(
-				protocol.TypeAuthFailed, "auth_failed", "服务身份无效", ""))
+			protocol.WriteError(w, http.StatusUnauthorized, protocol.TypeAuthFailed, "auth_failed", "服务身份无效", "")
 			return
 		}
 		mux.ServeHTTP(w, r)
@@ -112,7 +111,7 @@ func (d Deps) projectionPayload(r *http.Request) (map[string]any, error) {
 	return out, nil
 }
 
-// writeError 输出统一内部错误信封。
+// writeError 输出统一内部错误信封；404 语义分支（投影未配置）留在调用侧函数内。
 func (d Deps) writeError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	message := "内部错误"
@@ -120,10 +119,7 @@ func (d Deps) writeError(w http.ResponseWriter, err error) {
 		status = http.StatusNotFound
 		message = "投影未配置"
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(protocol.NewErrorEnvelope(
-		protocol.TypeInternal, "internal", message, ""))
+	protocol.WriteError(w, status, protocol.TypeInternal, "internal", message, "")
 }
 
 // writeJSON 输出只读 JSON，不缓存。

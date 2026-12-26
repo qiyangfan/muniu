@@ -13,6 +13,7 @@ import (
 
 	"github.com/solvela/muniu/internal/alerting"
 	"github.com/solvela/muniu/internal/metering"
+	"github.com/solvela/muniu/internal/obskit"
 	"github.com/solvela/muniu/internal/store"
 )
 
@@ -103,31 +104,23 @@ func withDefaults(opts Options) Options {
 		opts.TierHours = []int64{720, 336, 168, 72, 24}
 	}
 	if opts.Settlement == "" {
-		opts.Settlement = "CNY"
+		opts.Settlement = metering.DefaultSettlement
 	}
 	return opts
 }
 
-// defaultDur / defaultPositive* 非正值一律视为未配置(显式零值不构成合法配置)。
+// defaultDur / defaultPositive* 非正值一律视为未配置(显式零值不构成合法配置);
+// 实现单源 obskit。
 func defaultDur(v, def time.Duration) time.Duration {
-	if v <= 0 {
-		return def
-	}
-	return v
+	return obskit.DefaultDur(v, def)
 }
 
 func defaultPositive(v, def int) int {
-	if v <= 0 {
-		return def
-	}
-	return v
+	return obskit.DefaultInt(v, def)
 }
 
 func defaultPositive64(v, def int64) int64 {
-	if v <= 0 {
-		return def
-	}
-	return v
+	return obskit.DefaultInt64(v, def)
 }
 
 // Start 启动评估循环(启动即评一轮,不等首个间隔)。

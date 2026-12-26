@@ -46,10 +46,7 @@ func Recover(logger *slog.Logger) Middleware {
 						"error_detail", tostring(rec),
 						"stack", string(debug.Stack()),
 					)
-					env := protocol.NewErrorEnvelope(protocol.TypeInternal, "internal", "服务内部错误", requestID)
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusInternalServerError)
-					_ = json.NewEncoder(w).Encode(env)
+					protocol.WriteError(w, http.StatusInternalServerError, protocol.TypeInternal, "internal", "服务内部错误", requestID)
 				}
 			}()
 			next.ServeHTTP(w, r)

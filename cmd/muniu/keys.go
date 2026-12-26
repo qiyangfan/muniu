@@ -235,21 +235,31 @@ func keysToggle(db *sql.DB, args []string, disable bool, stdout, stderr io.Write
 	return 0
 }
 
-// keysSubArgs 判定是否为 keys 子命令调用并返回其后参数，
-// 容忍 -c <path> 出现在子命令前的任意位置。
-func keysSubArgs(args []string) ([]string, bool) {
+// subCommandArgs 判定 args 是否为指定子命令的调用并返回其后参数，容忍 -c <path>
+// 出现在子命令前的任意位置。keys/admins/backup 三处 CLI 曾各抄一份同构循环，收敛于此。
+func subCommandArgs(args []string, names ...string) ([]string, bool) {
 	for i := 1; i < len(args); i++ {
-		switch {
-		case args[i] == "-c":
+		switch args[i] {
+		case "-c":
 			i++
-		case args[i] == "keys":
-			return args[i+1:], true
-		case strings.HasPrefix(args[i], "-"):
 		default:
+			for _, name := range names {
+				if args[i] == name {
+					return args[i+1:], true
+				}
+			}
+			if strings.HasPrefix(args[i], "-") {
+				continue
+			}
 			return nil, false
 		}
 	}
 	return nil, false
+}
+
+// keysSubArgs 判定是否为 keys 子命令调用并返回其后参数。
+func keysSubArgs(args []string) ([]string, bool) {
+	return subCommandArgs(args, "keys")
 }
 
 // runKeys 加载配置并执行 keys 子命令，返回进程退出码。

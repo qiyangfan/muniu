@@ -91,21 +91,7 @@ func (p *Proxy) attemptStream(w http.ResponseWriter, r *http.Request, upstream *
 // 不重发第二次请求，429 场景会双重计数上游限流器，计量 stream 列保持客户端意图。
 func (p *Proxy) streamRejected(w http.ResponseWriter, r *http.Request, ad adapter.Adapter,
 	m *meterState, resp *http.Response) (bool, failover.ErrorClass) {
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrBody))
-	class := ad.Classify(resp.StatusCode, b)
-
-	m.creditEvidence = isCreditExhausted(resp.StatusCode, b)
-	m.status, m.class = "error", class
-	if class == failover.ClassRateLimited {
-		m.retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
-	}
-	m.upstreamMsg = upstreamMessage(b, "上游供应商返回错误")
-	p.logger.Warn("上游非 2xx",
-		"request_id", loggingRequestID(r.Context()),
-		"status", resp.StatusCode,
-		"error_detail", truncateForLog(b),
-	)
-	return true, class
+	return true, p.absorbNon2xx(r, ad, m, resp, readNon2xxBody(resp), false, false)
 }
 
 // startEventReader 读帧 goroutine：阻塞读交给它，主 select 才能同时盯超时与断连。
@@ -382,7 +368,7 @@ func wireOf(ad adapter.Adapter, passthrough []byte, payload string, raw []byte) 
 		return raw // 透传适配器原字节
 	}
 	out := make([]byte, 0, len(passthrough)+10)
-	out = append(out, "data: "...)
+	out = append(out, sseDataPrefix...)
 	out = append(out, passthrough...)
 	out = append(out, "\n\n"...)
 	return out
@@ -416,7 +402,7 @@ func (p *Proxy) writeEvent(w http.ResponseWriter, raw []byte) {
 
 // writeStreamAbort 断言出口：流内错误帧加补发 [DONE]，让客户端干净收尾。
 func (p *Proxy) writeStreamAbort(w http.ResponseWriter, r *http.Request, code string) {
-	p.writeStreamAbortCode(w, r, protocol.TypeUpstreamError, code, "上游流中断,已生成部分可能不完整")
+	p.writeStreamAbortCode(w, r, protocol.TypeUpstreamError, code, sseAbortMsg)
 }
 
 // writeStreamAbortCode 断言出口通用形态，错误类型、码、文案参数化，预算中断与上游断流共用。
@@ -426,7 +412,7 @@ func (p *Proxy) writeStreamAbortCode(w http.ResponseWriter, r *http.Request, typ
 	if err != nil {
 		return
 	}
-	_, _ = w.Write([]byte("data: " + string(b) + "\n\ndata: [DONE]\n\n"))
+	_, _ = w.Write([]byte(sseDataPrefix + string(b) + "\n\ndata: [DONE]\n\n"))
 	flush(w)
 }
 

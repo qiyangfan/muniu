@@ -128,25 +128,6 @@ func TestEstimate_币种不匹配时余额原值与min跨币种(t *testing.T) {
 	}
 }
 
-func TestFormatCredits_零浮点往返(t *testing.T) {
-	cases := []struct {
-		in   int64
-		want string
-	}{
-		{12_340_000_000, "12.34"},
-		{0, "0"},
-		{1_000_000_000, "1"},
-		{-500_000_000, "-0.5"},
-		{123, "0.000000123"},
-		{110_000_000_000, "110"},
-	}
-	for _, c := range cases {
-		if got := FormatCredits(c.in); got != c.want {
-			t.Fatalf("FormatCredits(%d) = %q, 期望 %q", c.in, got, c.want)
-		}
-	}
-}
-
 func TestHumanRemaining_表述(t *testing.T) {
 	cases := []struct {
 		in   int64

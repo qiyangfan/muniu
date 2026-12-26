@@ -253,7 +253,7 @@ func refreshStrategyProxies(ctx context.Context, db *sql.DB, settlement string,
 		case config.KeyStrategyLeastUsed:
 			refreshMemberSpend(ctx, db, logger, provider.Name, pool)
 		case config.KeyStrategyRemaining:
-			refreshMemberBalances(ctx, db, settlement, logger, provider.Name, pool)
+			quota.RefreshMemberBalances(ctx, db, settlement, provider.Name, logger, applyMemberBalances(pool))
 		}
 	}
 }
@@ -269,29 +269,16 @@ func refreshMemberSpend(ctx context.Context, db *sql.DB, logger *slog.Logger,
 	pool.ReplaceMemberSpends(spend)
 }
 
-// refreshMemberBalances 刷新 remaining 的逐 key 有效余额代理;所有行计算完再一次提交,
-// 防止并发 Pick 看到部分成员新值、部分成员旧值。
-func refreshMemberBalances(ctx context.Context, db *sql.DB, settlement string,
-	logger *slog.Logger, provider string, pool *keypool.Pool) {
-	snapshots, err := store.ListBalanceSnapshots(ctx, db, provider)
-	if err != nil {
-		logger.Warn("余额投影刷新失败", "provider", provider, "error_detail", err.Error())
-		return
-	}
-	balances := map[string]keypool.MemberBalanceProjection{}
-	for _, snapshot := range snapshots {
-		if snapshot.KeyID == store.AccountKeyID || snapshot.BalanceCredits == nil {
-			continue
+// applyMemberBalances 余额投影入池回调:quota.MemberBalance → keypool 投影形态
+// (装配层转换,quota 不 import keypool,与 quotaWindowRecords 同纪律)。
+func applyMemberBalances(pool *keypool.Pool) func(map[string]quota.MemberBalance) {
+	return func(balances map[string]quota.MemberBalance) {
+		projections := make(map[string]keypool.MemberBalanceProjection, len(balances))
+		for id, mb := range balances {
+			projections[id] = keypool.MemberBalanceProjection{Credits: mb.Credits, Currency: mb.Currency}
 		}
-		credits, err := effectiveQuotaBalance(ctx, db, settlement, provider, snapshot)
-		if err != nil {
-			logger.Warn("逐 key 余额衰减读取失败", "provider", provider,
-				"member_id", snapshot.KeyID, "error_detail", err.Error())
-			return // 保留完整旧投影,避免提交半份快照
-		}
-		balances[snapshot.KeyID] = keypool.MemberBalanceProjection{Credits: credits, Currency: snapshot.Currency}
+		pool.ReplaceMemberBalances(projections)
 	}
-	pool.ReplaceMemberBalances(balances)
 }
 
 // quotaWindowRecords 存储档案行 → 池恢复记录(装配层转换,store 不 import keypool)。
@@ -312,7 +299,7 @@ func quotaWindowRecords(rows []store.MemberQuotaRow) []keypool.WindowRecord {
 	return out
 }
 
-// quotaKeepSet 档案孤儿对账保留集:池成员全量;volc-ark 渠道额外保留账户哨兵行。
+// providerQuotaKind 渠道额度源种类投影:未声明或 none 返回空串(无源不观测)。
 func providerQuotaKind(prov config.Provider) string {
 	if prov.Quota == nil || prov.Quota.Kind == config.QuotaKindNone {
 		return ""
@@ -333,7 +320,8 @@ func quotaKeepSet(pool *keypool.Pool, prov config.Provider) map[string]bool {
 }
 
 // quotaHeaderObserver 被动捕获观察者(装配边界):proxy 回传 claude-oauth 渠道 2xx 的
-// 原始响应头,此处解析并立即更新当前池,再非阻塞投递后台持久化;头缺失/解析失败零覆写,
+// 原始响应头,此处解析并立即更新当前池,再非阻塞投递后台持久化;头缺失/解析失败零副作用
+// (ParseUnifiedHeaders 契约,见 quota/anthropic.go),
 // 观测零冷却零禁用。sourceKind 校验阻止拓扑热替换后的旧响应污染新额度源。
 func quotaHeaderObserver(holder *atomic.Pointer[proxy.Proxy],
 	serviceHolder *atomic.Pointer[quota.Service], logger *slog.Logger,

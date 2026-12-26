@@ -1,5 +1,5 @@
 // Package store 承载 SQLite 存取：打开(pragma)、embed 迁移执行与 repo 方法。
-// store 只被 metering/auth/tenant 消费，依赖方向只出不进；
+// store 依赖方向只出不进(消费方:admin/auth/balance/breakglass/control/metering/quota/ratelimit/semantic);
 // 已应用的迁移文件禁改，修 schema 只追加新文件。
 package store
 

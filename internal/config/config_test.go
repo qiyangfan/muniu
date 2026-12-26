@@ -1411,3 +1411,42 @@ model_routes:
 		t.Fatalf("bearer anthropic 声明 claude-oauth 应加载期拒绝: %v", err)
 	}
 }
+
+func TestLoad_metering缺省物化(t *testing.T) {
+	// managed 前置：服务身份与 base_url
+	mustLoad := func(meteringExtra string) (*Config, error) {
+		return Load(writeTemp(t, `
+control_plane:
+  mode: managed
+  base_url: "http://127.0.0.1:8788"
+  service_token: "token-0123456789abcdef"
+providers:
+  - { name: a, adapter: openai, base_url: "https://api.a.com/v1", keys: [{ env: K1 }], weight: 1 }
+model_routes:
+  a:
+    - { provider: a, model: m, priority: 0 }
+metering:
+`+meteringExtra))
+	}
+	// buffer_capacity 缺省须在 validate 期物化为 1_000_000（消费方不再各自兜底）
+	cfg, err := mustLoad("")
+	if err != nil {
+		t.Fatalf("合法配置应通过: %v", err)
+	}
+	if cfg.Metering.BufferCapacity != 1_000_000 {
+		t.Fatalf("buffer_capacity 缺省应物化为 1_000_000, 实得 %d", cfg.Metering.BufferCapacity)
+	}
+	// 显式声明时原样保留
+	cfg, err = mustLoad("  buffer_capacity: 4096\n")
+	if err != nil {
+		t.Fatalf("显式 buffer_capacity 应通过: %v", err)
+	}
+	if cfg.Metering.BufferCapacity != 4096 {
+		t.Fatalf("显式 buffer_capacity 应原样保留, 实得 %d", cfg.Metering.BufferCapacity)
+	}
+	// 物化后缺省值仍须满足 ≥ flush_batch 约束
+	_, err = mustLoad("  flush_batch: 2_000_000\n")
+	if err == nil || !strings.Contains(err.Error(), "不可小于 flush_batch") {
+		t.Fatalf("buffer_capacity 物化后仍应受 ≥ flush_batch 约束: %v", err)
+	}
+}

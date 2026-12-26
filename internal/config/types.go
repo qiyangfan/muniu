@@ -330,7 +330,7 @@ type Config struct {
 		FlushIntervalMs int    `yaml:"flush_interval_ms"`
 		FlushBatch      int    `yaml:"flush_batch"`
 		Sink            string `yaml:"sink"`             // local 或 control，缺省 local；managed 缺省 control
-		BufferCapacity  int    `yaml:"buffer_capacity"`  // control 投递失败的本地缓冲行数上限，缺省 1_000_000
+		BufferCapacity  int    `yaml:"buffer_capacity"`  // control 投递失败的本地缓冲行数上限，0 取缺省 1_000_000（validate 物化）
 		Settlement      string `yaml:"settlement"`       // 本位币 CNY 或 USD，缺省 CNY；credit 锚定本位币，1 credit = 1e-9 本位币
 		FXUSDCNYMilli   int64  `yaml:"fx_usd_cny_milli"` // 汇率，1 USD = fx/1000 CNY，如 7.200 即 7200；仅异币种价目需要
 	} `yaml:"metering"`

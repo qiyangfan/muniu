@@ -16,7 +16,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/solvela/muniu/internal/protocol"
@@ -41,12 +40,17 @@ func (p *Proxy) HandlerGemini() http.Handler {
 			return
 		}
 		if stream {
-			sw := &geminiStreamWriter{ResponseWriter: w, enc: protocol.NewGeminiStreamEncoder(pathModel)}
+			sw := &geminiStreamWriter{enc: protocol.NewGeminiStreamEncoder(pathModel)}
+			sw.ResponseWriter = w
+			sw.sink = sw // 骨架协议钩子回接自身
 			defer sw.finish()
 			p.handleChat(sw, r2)
 			return
 		}
-		nw := &geminiNonStreamWriter{ResponseWriter: w, modelVersion: pathModel}
+		nw := &geminiNonStreamWriter{
+			bufferedNonStreamCore: bufferedNonStreamCore{ResponseWriter: w, bufferErrors: true},
+			modelVersion:          pathModel,
+		}
 		defer nw.flush()
 		p.handleChat(nw, r2)
 	})
@@ -106,10 +110,7 @@ func (p *Proxy) geminiInbound(w http.ResponseWriter, r *http.Request,
 	if res.Chat != nil {
 		payload = res.Chat.Raw
 	}
-	r2 := withInbound(r.Clone(r.Context()), nat)
-	r2.Body = io.NopCloser(bytes.NewReader(payload))
-	r2.ContentLength = int64(len(payload))
-	r2.Header.Set("Content-Length", strconv.Itoa(len(payload)))
+	r2 := rebuildInboundRequest(r, nat, payload)
 	return withLane(r2, protocol.InboundGemini), true
 }
 
@@ -166,45 +167,16 @@ func geminiStatusOf(typ string) (int, string) {
 	}
 }
 
-// ---- 非流式：翻译路径缓冲后改写为 GenerateContentResponse 并把错误信封改写为 Gemini 形态；
-// 直通模式位恒等直写，零缓冲零改写 ----
+// ---- 非流式：骨架承载状态位与缓冲（bufferErrors=true，错误信封随成功体一同缓冲）；
+// flush 把 200 成功体改写为 GenerateContentResponse，错误信封改写为 Gemini 形态 ----
 
 type geminiNonStreamWriter struct {
-	http.ResponseWriter
+	bufferedNonStreamCore
 	modelVersion string
-	status       int
-	body         bytes.Buffer
-	flushed      bool
-	native       bool // 直通模式位，setNativeMode 仅首字节提交前生效
 }
 
-// setNativeMode 直通模式位：首字节提交前唯一切换点，已提交绝不切换。
-func (w *geminiNonStreamWriter) setNativeMode(n bool) {
-	if w.flushed {
-		return
-	}
-	w.native = n
-}
-
-func (w *geminiNonStreamWriter) WriteHeader(code int) {
-	w.status = code
-	w.ResponseWriter.WriteHeader(code)
-	w.flushed = true
-}
-
-func (w *geminiNonStreamWriter) Write(b []byte) (int, error) {
-	if w.status == 0 {
-		w.status = http.StatusOK
-		w.ResponseWriter.WriteHeader(http.StatusOK)
-	}
-	if w.native {
-		return w.ResponseWriter.Write(b) // 直通恒等写：成功体、上游错误信封与升格 400 均不缓冲
-	}
-	return w.body.Write(b) // 200 成功体与错误信封都缓冲，flush 统一改写为 Gemini 形态
-}
-
-// flush 在委托返回后执行：翻译路径 200 成功体改写为 GenerateContentResponse，错误信封改写为
-// Gemini 形态；直通已恒等直写，无缓冲。
+// flush 在委托返回后执行：翻译路径 200 成功体改写为 GenerateContentResponse，错误信封
+// OpenAI 形态改写为 Gemini 形态（SDK error.message 可读，解析失败宁原样透传）；直通已恒等直写，无缓冲。
 func (w *geminiNonStreamWriter) flush() {
 	if w.native {
 		return
@@ -217,7 +189,6 @@ func (w *geminiNonStreamWriter) flush() {
 		_, _ = w.ResponseWriter.Write(out)
 		return
 	}
-	// 错误信封 OpenAI 形态改写为 Gemini 形态：SDK error.message 可读，解析失败宁原样透传
 	var probe struct {
 		Error struct {
 			Message string `json:"message"`
@@ -242,92 +213,50 @@ func writeGeminiErrorRaw(w http.ResponseWriter, code int, msg, glStatus string) 
 	_, _ = w.Write(append(b, '\n'))
 }
 
-// ---- 流式：翻译路径把 SSE 帧映射为 Gemini 流帧、增量收束为终帧；直通模式位恒等透传上游
-// 原字节，不合成终帧、不改写错误信封 ----
+// ---- 流式：骨架承载直通位、分帧泵与终态吞帧；[DONE] 终态由 Complete 收束增量并写终帧 ----
 
+// geminiStreamWriter 骨架承载直通位、分帧泵与终态吞帧；gemini 无 Init 概念（首帧不变式
+// 仅翻位），[DONE] 终态由 Complete 收束增量并写终帧(usage/finishReason)，流中错误帧
+// 不映射状态码（头已提交）仅取可读 message。
 type geminiStreamWriter struct {
-	http.ResponseWriter
-	enc      *protocol.GeminiStreamEncoder
-	finished bool
-	native   bool   // 直通模式位，setNativeMode 仅首字节提交前生效
-	tail     []byte // 半帧残留：SSE 以 \n\n 分隔，Write 边界不保证对齐
+	sseStreamCore
+	enc *protocol.GeminiStreamEncoder
 }
 
-// setNativeMode 直通模式位：首字节提交前唯一切换点，已提交绝不切换。
-func (w *geminiStreamWriter) setNativeMode(n bool) {
-	if w.finished {
+// initEvent gemini 无 Init 事件，nil 即骨架只翻 created 位不产帧。
+func (w *geminiStreamWriter) initEvent() []byte { return nil }
+
+func (w *geminiStreamWriter) feedEvents(line string) [][]byte { return w.enc.Feed([]byte(line)) }
+
+// failedEvent 流中错误帧：诚实失败，不伪造正常终帧；错误类型不映射状态码（头已提交），仅取可读 message。
+func (w *geminiStreamWriter) failedEvent(msg string) []byte { return w.enc.Failed(msg) }
+
+func (w *geminiStreamWriter) doneEvents() [][]byte { return w.enc.Complete() }
+
+// rewriteResidual 流未开始时的 tail 残留处理：管道错误信封改写为 Gemini error JSON，
+// 解析失败宁原样透传。状态码已由管道 WriteHeader 写出，不可重复，此处仅改写 body 形态。
+func (w *geminiStreamWriter) rewriteResidual() {
+	if len(w.tail) == 0 {
 		return
 	}
-	w.native = n
-}
-
-func (w *geminiStreamWriter) Write(b []byte) (int, error) {
-	if w.native {
-		// 直通：原字节透传并冲刷，与翻译路径逐事件节奏一致
-		n, err := w.ResponseWriter.Write(b)
-		if f, ok := w.ResponseWriter.(http.Flusher); ok {
-			f.Flush()
-		}
-		return n, err
-	}
-	if w.finished {
-		return len(b), nil // 终帧已写出，吞掉后续 [DONE] 等
-	}
-	w.tail = append(w.tail, b...)
-	for {
-		idx := bytes.Index(w.tail, []byte("\n\n"))
-		if idx < 0 {
-			break
-		}
-		line := strings.TrimPrefix(string(w.tail[:idx]), "data: ")
-		w.tail = w.tail[idx+2:]
-		if err := w.feedFrame(strings.TrimSpace(line)); err != nil {
-			return 0, err
-		}
-	}
-	return len(b), nil
-}
-
-// feedFrame 处理一帧完整 SSE data：OpenAI chunk 转 Gemini 帧，[DONE] 转终态，错误信封帧转 error。
-func (w *geminiStreamWriter) feedFrame(line string) error {
-	if line == "" {
-		return nil
-	}
-	if line == "[DONE]" {
-		w.complete()
-		return nil
-	}
-	// 流中错误帧信封：诚实失败，不伪造正常终帧
 	var probe struct {
 		Error *struct {
 			Message string `json:"message"`
 			Type    string `json:"type"`
 		} `json:"error"`
 	}
-	if json.Unmarshal([]byte(line), &probe) == nil && probe.Error != nil {
+	if json.Unmarshal(bytes.TrimSpace(w.tail), &probe) == nil && probe.Error != nil {
 		msg := probe.Error.Message
 		if msg == "" {
-			msg = "上游流中断,已生成部分可能不完整"
+			msg = "上游处理失败"
 		}
-		w.emit(appendSSE(w.enc.Failed(msg)))
-		w.finished = true
-		return nil
+		code, status := geminiStatusOf(probe.Error.Type)
+		// 必须直写底层 ResponseWriter：经 wrapper 会再次进入 tail 缓冲被丢弃，finish 语义即最后一步
+		writeGeminiErrorRaw(w.ResponseWriter, code, msg, status)
+	} else {
+		_, _ = w.ResponseWriter.Write(w.tail)
 	}
-	for _, ev := range w.enc.Feed([]byte(line)) {
-		w.emit(appendSSE(ev))
-	}
-	return nil
-}
-
-// complete 终态：增量收束并写终帧(usage/finishReason)；直通模式零合成。
-func (w *geminiStreamWriter) complete() {
-	if w.finished || w.native {
-		return
-	}
-	for _, ev := range w.enc.Complete() {
-		w.emit(appendSSE(ev))
-	}
-	w.finished = true
+	w.tail = nil
 }
 
 // finishClean 无终止标记协议的干净收尾：由 streamFinalizer 在上游 StreamCloseDone 关流时触发，
@@ -345,46 +274,8 @@ func (w *geminiStreamWriter) finishClean() {
 // 流已开始的三态各有既定出口：断流走 writeStreamAbort 错误帧，干净关流走 finishClean 终帧，
 // 客户端断连则对端不可达；经此函数时 finished 或 tail 已定型，无第三种合成。
 func (w *geminiStreamWriter) finish() {
-	if w.native || w.finished || len(w.tail) == 0 {
+	if w.finished || w.native {
 		return
 	}
-	var probe struct {
-		Error *struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(bytes.TrimSpace(w.tail), &probe) == nil && probe.Error != nil {
-		msg := probe.Error.Message
-		if msg == "" {
-			msg = "上游处理失败"
-		}
-		code, status := geminiStatusOf(probe.Error.Type)
-		// 状态码已由管道 WriteHeader 写出，不可重复；此处仅改写 body 形态
-		writeGeminiErrorRaw(w.ResponseWriter, code, msg, status)
-	} else {
-		_, _ = w.ResponseWriter.Write(w.tail)
-	}
-	w.tail = nil
-}
-
-func (w *geminiStreamWriter) emit(frame []byte) {
-	_, _ = w.ResponseWriter.Write(frame) //nolint:gosec // 帧由适配器按协议编码后透传
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-// Flush 穿透 http.Flusher 探测，trackWriter 与逐事件冲刷契约依赖此方法。
-func (w *geminiStreamWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-// Flush 穿透，非流式场景无人调用，保持接口完整。
-func (w *geminiNonStreamWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
+	w.rewriteResidual()
 }

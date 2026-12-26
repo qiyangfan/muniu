@@ -37,6 +37,7 @@ import (
 	"github.com/solvela/muniu/internal/plugin"
 	"github.com/solvela/muniu/internal/protocol"
 	"github.com/solvela/muniu/internal/proxy"
+	"github.com/solvela/muniu/internal/quota"
 	"github.com/solvela/muniu/internal/ratelimit"
 	"github.com/solvela/muniu/internal/semantic"
 	"github.com/solvela/muniu/internal/server"
@@ -203,7 +204,7 @@ func assemble(ctx context.Context, cfg *config.Config, cfgPath string, logger *s
 	quotas, quotaSource := managedQuotas(cfg)
 	verifier, entries := newVerifierAndRoutes(ctx, cfg, db, logger, chatProxy, tpm, sharedBackend, quotaSource)
 
-	controlRuntime, err := buildControlRuntime(ctx, controlWiring{
+	controlRuntime, err := newControlRuntime(ctx, controlWiring{
 		cfg: cfg, cfgPath: cfgPath, db: db, logger: logger,
 		client: controlClient, keys: controlKeys, px: chatProxy, buildPool: buildPool,
 		pricingDir: pricingDir, imageDir: imageDir, settlement: settlement, fxMilli: pricing.fxMilli,
@@ -577,7 +578,7 @@ func newRuntimeDeps(ctx context.Context, cfg *config.Config, logger *slog.Logger
 	registry := adapter.NewRegistry()
 	settlement := strings.ToUpper(cfg.Metering.Settlement)
 	if settlement == "" {
-		settlement = "CNY"
+		settlement = metering.DefaultSettlement
 	}
 	buildPool := newPoolBuilder(ctx, db, registry, logger, settlement)
 	pools, err := buildAllPools(cfg.Providers, buildPool)
@@ -702,12 +703,8 @@ func newMeteringPipeline(
 		},
 	}
 	if cfg.Metering.Sink == "control" {
-		bufferCap := cfg.Metering.BufferCapacity
-		if bufferCap <= 0 {
-			bufferCap = 1_000_000
-		}
 		opts.Remote = control.NewUsageSink(ctx, db, controlClient)
-		opts.Buffer = metering.NewBufferStore(ctx, db, bufferCap)
+		opts.Buffer = metering.NewBufferStore(ctx, db, cfg.Metering.BufferCapacity)
 	}
 	return metering.NewPipeline(ctx, db, opts, logger)
 }
@@ -798,52 +795,8 @@ func restoreMemberProjections(ctx context.Context, db *sql.DB, logger *slog.Logg
 		}
 	}
 	if provider.KeyStrategy == config.KeyStrategyRemaining {
-		restoreMemberBalances(ctx, db, settlement, logger, provider.Name, pool)
+		quota.RefreshMemberBalances(ctx, db, settlement, provider.Name, logger, applyMemberBalances(pool))
 	}
-}
-
-// restoreMemberBalances 恢复 remaining 的有效余额投影,按快照后归因消耗衰减。
-func restoreMemberBalances(ctx context.Context, db *sql.DB, settlement string,
-	logger *slog.Logger, provider string, pool *keypool.Pool) {
-	snapshots, err := store.ListBalanceSnapshots(ctx, db, provider)
-	if err != nil {
-		logger.Warn("余额投影初载失败", "provider", provider, "error_detail", err.Error())
-		return
-	}
-	balances := map[string]keypool.MemberBalanceProjection{}
-	for _, snapshot := range snapshots {
-		if snapshot.KeyID == store.AccountKeyID || snapshot.BalanceCredits == nil {
-			continue
-		}
-		credits, err := effectiveQuotaBalance(ctx, db, settlement, provider, snapshot)
-		if err != nil {
-			logger.Warn("逐 key 余额衰减初载失败", "provider", provider,
-				"member_id", snapshot.KeyID, "error_detail", err.Error())
-			return // 保留旧投影,不提交半份新快照
-		}
-		balances[snapshot.KeyID] = keypool.MemberBalanceProjection{Credits: credits, Currency: snapshot.Currency}
-	}
-	pool.ReplaceMemberBalances(balances)
-}
-
-// effectiveQuotaBalance 快照余额按该成员快照后已结算归因消耗衰减;币种不一致时保留原快照值,
-// 与余额服务的结算币种守卫同一纪律。
-func effectiveQuotaBalance(ctx context.Context, db *sql.DB, settlement, provider string,
-	snapshot store.BalanceSnapshot) (int64, error) {
-	credits := *snapshot.BalanceCredits
-	if snapshot.Currency != settlement || snapshot.AsOfAt.IsZero() {
-		return credits, nil
-	}
-	spend, err := store.MemberSpendSince(ctx, db, provider, snapshot.KeyID,
-		snapshot.AsOfAt.UTC().Format(time.RFC3339))
-	if err != nil {
-		return 0, err
-	}
-	credits -= spend
-	if credits < 0 {
-		credits = 0
-	}
-	return credits, nil
 }
 
 // restoreCooldownState 启动恢复冷却桶,清理过期与拓扑孤儿;store 故障只降级恢复,不影响转发。
@@ -945,7 +898,7 @@ type pricingAssembly struct {
 func newPricingAssembly(ctx context.Context, cfg *config.Config, db *sql.DB) (pricingAssembly, error) {
 	settlement := strings.ToUpper(cfg.Metering.Settlement)
 	if settlement == "" {
-		settlement = metering.SettlementCNY
+		settlement = metering.DefaultSettlement
 	}
 	fx := cfg.Metering.FXUSDCNYMilli
 	staticDefs := make(map[string]staticPricing, len(cfg.Pricing))
@@ -1120,7 +1073,7 @@ func registerPlugin(ctx context.Context, reg *plugin.Registry, pc config.PluginC
 	}
 	mib := pc.MemoryLimitMiB
 	if mib == 0 {
-		mib = 64 // 与 plugin.ResourceDefaults 对齐，config 层保持零值语义
+		mib = plugin.DefaultMemoryLimitPages * 64 / 1024 // 由 ResourceDefaults 推导 MiB，缺省调整时两处不漂移
 	}
 	if _, _, err := reg.Register(ctx, plugin.Options{
 		Name:             pc.Name,

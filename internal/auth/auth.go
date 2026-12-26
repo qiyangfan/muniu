@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -576,10 +575,8 @@ func (v *Verifier) Middleware(next http.Handler) http.Handler {
 			} else if errors.Is(err, errKeyDisabled) {
 				msg = "API key 已停用,请联系管理员重新启用"
 			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(protocol.StatusForType(protocol.TypeAuthFailed))
-			_ = json.NewEncoder(w).Encode(protocol.NewErrorEnvelope(
-				protocol.TypeAuthFailed, "auth_failed", msg, logging.RequestIDFrom(r.Context())))
+			protocol.WriteError(w, protocol.StatusForType(protocol.TypeAuthFailed),
+				protocol.TypeAuthFailed, "auth_failed", msg, logging.RequestIDFrom(r.Context()))
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, info)))

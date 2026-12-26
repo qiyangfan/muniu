@@ -557,14 +557,7 @@ func (e *ResponsesStreamEncoder) feedText(out *[][]byte, text *string) {
 
 // feedToolCall 单个 tool_calls 增量：按内层 index 累积，首次出现从 item_1 起独立编号。
 func (e *ResponsesStreamEncoder) feedToolCall(out *[][]byte, raw json.RawMessage) {
-	var tc struct {
-		Index    *int   `json:"index"`
-		ID       string `json:"id"`
-		Function struct {
-			Name      string `json:"name"`
-			Arguments string `json:"arguments"`
-		} `json:"function"`
-	}
+	var tc ToolCallDelta
 	_ = json.Unmarshal(raw, &tc)
 	idx := 0
 	if tc.Index != nil {
@@ -737,22 +730,12 @@ type respOutputItem struct {
 	Arguments string `json:"arguments"`
 }
 
-// chatToolCall 是 chat 响应内 tool_calls 元素的固定形态（非流式完整对象）。
-type chatToolCall struct {
-	Index    int    `json:"index"`
-	ID       string `json:"id"`
-	Type     string `json:"type"`
-	Function struct {
-		Name      string `json:"name"`
-		Arguments string `json:"arguments"`
-	} `json:"function"`
-}
+// chatToolCall/newChatToolCall 已下沉 dto.go 单源;
+// 本文件保留别名以缩小改动面。
+type chatToolCall = ChatToolCall
 
 func newChatToolCall(index int, id, name, arguments string) chatToolCall {
-	tc := chatToolCall{Index: index, ID: id, Type: "function"}
-	tc.Function.Name = name
-	tc.Function.Arguments = arguments
-	return tc
+	return NewChatToolCall(index, id, name, arguments)
 }
 
 // chatUsageFromResponses Responses usage → canonical usage，details 子键取 cached/reasoning。

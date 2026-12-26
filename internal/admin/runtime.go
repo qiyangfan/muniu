@@ -49,14 +49,14 @@ func runtimeStatus(d Deps) http.HandlerFunc {
 			out["registration"] = d.Runtime.RegistrationStatus()
 			stats, err := d.Runtime.CommandStats(r.Context())
 			if err != nil {
-				stats = map[string]int64{"pending": 0, "acked": 0, "failed": 0}
+				stats = emptyCommandStats()
 			}
 			out["commands"] = stats
 		} else {
 			out["instance_id"] = ""
 			out["snapshot"] = control.SnapshotStatus{}
 			out["registration"] = control.RegistrationStatus{State: "disabled"}
-			out["commands"] = map[string]int64{"pending": 0, "acked": 0, "failed": 0}
+			out["commands"] = emptyCommandStats()
 		}
 		writeJSON(w, 200, out)
 	}
@@ -109,12 +109,21 @@ func sharedProjection(env *control.SnapshotEnvelope) map[string]any {
 	}
 }
 
+// emptyCommandStats 查询失败或运行时禁用时的零值命令统计，键集与 CommandStats 成功路径一致。
+func emptyCommandStats() map[string]int64 {
+	return map[string]int64{
+		control.CommandStatusPending: 0,
+		control.CommandStatusAcked:   0,
+		control.CommandStatusFailed:  0,
+	}
+}
+
 // runtimeCommands GET /admin/v1/runtime/commands。
 func runtimeCommands(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if d.Runtime == nil {
 			writeJSON(w, 200, map[string]any{"enabled": false, "commands": []any{},
-				"stats": map[string]int64{"pending": 0, "acked": 0, "failed": 0}})
+				"stats": emptyCommandStats()})
 			return
 		}
 		cmds, err := d.Runtime.Commands(r.Context(), 50)
@@ -124,7 +133,7 @@ func runtimeCommands(d Deps) http.HandlerFunc {
 		}
 		stats, err := d.Runtime.CommandStats(r.Context())
 		if err != nil {
-			stats = map[string]int64{"pending": 0, "acked": 0, "failed": 0}
+			stats = emptyCommandStats()
 		}
 		writeJSON(w, 200, map[string]any{"enabled": true, "commands": cmds, "stats": stats})
 	}

@@ -39,18 +39,18 @@ func (p *Proxy) handleImages(w http.ResponseWriter, r *http.Request) {
 		p.writeError(tw, r, protocol.TypeBadRequest, "bad_request", "请求不符合 images 格式")
 		return
 	}
-	topo := p.topo.Load()
-	req, done := p.imagePluginHook(tw, r, body, req)
-	if done {
-		return
-	}
+	topo := p.topo.Load() // 请求入口加载一次，全程同一快照
 	cands, ok := topo.routes[req.Model]
 	if !ok || len(cands) == 0 {
 		p.writeError(tw, r, protocol.TypeBadRequest, "model_not_found", "模型别名不存在: "+req.Model)
 		return
 	}
-	// key 级模型白名单闸：images 管道在插件后单点解析，此处校验即最终别名
+	// key 级模型白名单闸之一：先于插件钩子，被拒请求不产生插件副作用（与 embeddings/multimodal 同链序）
 	if !p.enforceModelAllowlist(tw, r, req.Model) {
+		return
+	}
+	req, cands, done := p.imagePluginHook(tw, r, topo, body, req, cands)
+	if done {
 		return
 	}
 	cost, currency, over := p.imagePreflight(tw, r, req)
@@ -60,26 +60,25 @@ func (p *Proxy) handleImages(w http.ResponseWriter, r *http.Request) {
 	p.runImageCandidates(tw, r, topo, req, cands, cost, currency)
 }
 
-// imagePluginHook 插件改写钩子：重解析后返回新请求，白名单在最终别名上另行校验。
-func (p *Proxy) imagePluginHook(tw *trackWriter, r *http.Request, body []byte,
-	req *protocol.ImageRequest) (*protocol.ImageRequest, bool) {
-	if p.plugins == nil {
-		return req, false
-	}
-	res, done := p.applyPlugins(tw, r, body)
-	if done {
-		return req, true
-	}
-	if len(res.ModifiedBy) == 0 {
-		return req, false
-	}
-	nreq, err := protocol.ParseImageRequest(res.Body)
-	if err != nil {
-		p.writeError(tw, r, protocol.TypeBadRequest, "plugin_rejected", "插件改写后请求非法")
-		return req, true
-	}
-	p.markPluginModified(tw, r, res.ModifiedBy)
-	return nreq, false
+// imagePluginHook 插件改写钩子：与 chat/embeddings 同走 rewriteModelHook 公共链——
+// 改写产物重解析、按最终别名重路由并复核白名单后留痕，回写请求与候选。
+func (p *Proxy) imagePluginHook(tw *trackWriter, r *http.Request, topo *topologySnapshot, body []byte,
+	req *protocol.ImageRequest, cands []config.Candidate) (*protocol.ImageRequest, []config.Candidate, bool) {
+	var nreq *protocol.ImageRequest
+	failed := p.rewriteModelHook(tw, r, topo, body, "插件改写后请求非法",
+		func(body []byte) (string, error) {
+			parsed, err := protocol.ParseImageRequest(body)
+			if err != nil {
+				return "", err
+			}
+			nreq = parsed
+			return parsed.Model, nil
+		},
+		func(model string) bool {
+			req, cands = nreq, topo.routes[model]
+			return true
+		})
+	return req, cands, failed
 }
 
 // imagePreflight 生成成本预检：价目缺失按 0 成本，超 key 单请求预算即 402。
@@ -101,99 +100,21 @@ func (p *Proxy) imagePreflight(tw *trackWriter, r *http.Request, req *protocol.I
 	return cost, price.Currency, false
 }
 
-// runImageCandidates 候选循环：oauth 收窄、取 key、预算、尝试、按 Decide 动作分支。
-//
-//nolint:cyclop // 候选顺序状态机:跳过/取 key/预算/重试出口必须保持显式
+// runImageCandidates 候选循环入口:差异面收进 laneSpec,骨架见 runLaneCandidates。
 func (p *Proxy) runImageCandidates(tw *trackWriter, r *http.Request, topo *topologySnapshot,
 	req *protocol.ImageRequest, cands []config.Candidate, cost int64, currency string) {
-	fcs := make([]failover.Candidate, len(cands))
-	for i, c := range cands {
-		fcs[i] = failover.Candidate{Provider: c.Provider, Model: c.Model, Priority: c.Priority, Weight: c.Weight}
-	}
-	iter := failover.NewIterator(fcs, p.randIntn)
-	st := p.newLaneAttemptState()
-	var pending *failover.Candidate
-	for {
-		var cand failover.Candidate
-		if pending != nil {
-			cand, pending = *pending, nil
-		} else {
-			next, ok := iter.Next()
-			if !ok {
-				p.finishImageExhausted(tw, r, st)
-				return
-			}
-			cand = next
-		}
-		if topo.authModes[cand.Provider] == adapter.AuthOAuth {
-			st.oauthSkipped = true
-			p.logger.Warn("oauth 渠道不支持 images lane,跳过候选",
-				"request_id", loggingRequestID(r.Context()), "provider", cand.Provider)
-			continue
-		}
-		pool := topo.pools[cand.Provider]
-		key := pool.Pick(time.Now())
-		if key == nil {
-			st.pool.note(pool.Availability(time.Now()))
-			continue
-		}
-		if p.laneBudgetExhausted(st) {
-			p.finishLaneBudgetExhausted(tw, r, st)
-			return
-		}
-		releaseTrial, admitted := p.laneAdmitted(cand.Provider)
-		if !admitted {
-			continue
-		}
-		p.runLaneAttemptHook(cand.Provider)
-		st.attempts++
-		m := &meterState{start: time.Now(), status: "ok", deadline: st.deadline, upstreamKeyID: key.ID}
-		_, class := p.runLaneAttempt(cand.Provider, pool, key, m, releaseTrial, func() (bool, failover.ErrorClass) {
+	p.runLaneCandidates(tw, r, topo, toFailoverCandidates(cands), &laneSpec{
+		label:        "images lane",
+		allFailedMsg: "上游供应商暂时不可用,已尝试全部候选",
+		attempt: func(cand failover.Candidate, key *keypool.Key, m *meterState) (bool, failover.ErrorClass) {
 			return p.attemptImages(tw, r, topo, topo.adapters[cand.Provider], cand, key, req, m)
-		})
-		p.recordImages(r, req.Model, cand, m, cost, currency)
-		if stop, next := p.imageFailureExit(tw, r, class, m); stop {
-			return
-		} else if next {
-			if shouldRetrySameProviderKey(tw.committed, class, m) {
-				st.last = class
-				pending = &cand
-				continue
-			}
-			st.last = class
-		}
-	}
-}
-
-// imageFailureExit 非成功出口：next=true 换道继续，否则请求终结。
-func (p *Proxy) imageFailureExit(tw *trackWriter, r *http.Request, class failover.ErrorClass,
-	m *meterState) (stop, next bool) {
-	if class == "" || tw.committed {
-		return true, false
-	}
-	switch failover.Decide(class, false, false) {
-	case failover.ActionNextCandidate:
-		return false, true
-	case failover.ActionReturn:
-		p.writeError(tw, r, classToType(class), string(class), m.upstreamMsg)
-	}
-	return true, false
-}
-
-// finishImageExhausted 候选耗尽：oauth 唯一跳因时显式信封，池耗尽按 429/503 分级。
-func (p *Proxy) finishImageExhausted(tw *trackWriter, r *http.Request, st *laneAttemptState) {
-	if tw.committed {
-		return
-	}
-	if p.finishLanePoolExhausted(tw, r, st) {
-		return
-	}
-	if st.oauthSkipped && st.last == "" && !st.pool.skipped {
-		p.writeError(tw, r, protocol.TypeBadRequest, oauthLaneUnsupportedCode,
-			"该别名的候选均为 OAuth 订阅渠道,不支持 images lane,请为别名配置非 oauth 候选")
-		return
-	}
-	p.writeError(tw, r, classToType(st.last), "all_candidates_failed", "上游供应商暂时不可用,已尝试全部候选")
+		},
+		afterAttempt: func(cand failover.Candidate, m *meterState) *meterState {
+			p.recordImages(r, req.Model, cand, m, cost, currency)
+			return nil
+		},
+		onReturn: p.returnClassEnvelope,
+	})
 }
 
 // imageFail 统一失败出口：落分类并终结请求。
@@ -263,16 +184,7 @@ func (p *Proxy) imageResponse(w http.ResponseWriter, r *http.Request, resp *http
 // imageNon2xx 图像上游非 2xx：归类并记录可读 message，信封由候选循环统一输出。
 func (p *Proxy) imageNon2xx(r *http.Request, ad adapter.Adapter, m *meterState,
 	resp *http.Response) (bool, failover.ErrorClass) {
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrBody))
-	class := ad.Classify(resp.StatusCode, b)
-
-	m.creditEvidence = isCreditExhausted(resp.StatusCode, b)
-	if class == failover.ClassRateLimited {
-		m.retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
-	}
-	m.upstreamMsg = upstreamMessage(b, "上游供应商返回错误")
-	m.status, m.class = "error", class
-	return true, class
+	return true, p.absorbNon2xx(r, ad, m, resp, readNon2xxBody(resp), false, false)
 }
 
 func (p *Proxy) recordImages(r *http.Request, alias string, cand failover.Candidate,
@@ -280,10 +192,7 @@ func (p *Proxy) recordImages(r *http.Request, alias string, cand failover.Candid
 	if p.pipeline == nil {
 		return
 	}
-	tenant, key := "", ""
-	if info := auth.KeyFrom(r.Context()); info != nil {
-		tenant, key = info.TenantID, info.ID
-	}
+	tenant, key := meterIdentity(r)
 	total := time.Since(m.start).Milliseconds()
 	row := metering.NewRow(metering.RowParams{
 		RequestID: loggingRequestID(r.Context()), TenantID: tenant, APIKeyID: key,
@@ -293,8 +202,5 @@ func (p *Proxy) recordImages(r *http.Request, alias string, cand failover.Candid
 	if m.status == "ok" {
 		row.CostCredits = cost
 	}
-	UpstreamTotal.Inc(cand.Provider, errorClassOf(m))
-	RequestsTotal.Inc(alias, m.status)
-	RequestDuration.Observe(float64(total))
-	p.pipeline.Submit(row)
+	p.submitMeterRow(cand, alias, m, total, row)
 }

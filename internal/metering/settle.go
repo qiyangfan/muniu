@@ -14,6 +14,15 @@ func ValidSettlement(s string) bool {
 	return s == SettlementCNY || s == SettlementUSD
 }
 
+// ValidCurrency 报价币种取值域(与本位币同值域,语义不同:报价币种是价目原币种,
+// 本位币是 credit 锚定);币种白名单单源此处,消除 cmd/admin/config 三处硬编码。
+func ValidCurrency(s string) bool {
+	return s == SettlementCNY || s == SettlementUSD
+}
+
+// DefaultSettlement 本位币缺省值(显式零值视为未配置,validate 与装配共用)。
+const DefaultSettlement = SettlementCNY
+
 // SettlePrice 报价价目 → 本位币价目：币种相同原样返回；异币种按汇率换算，
 // 逐段独立 ceil，对供应商友好口径，宁多勿少。
 // fxCnyPerUsdMilli 恒为 1 USD = fx/1000 CNY，如 7200 = 7.200，方向固定不取倒数。

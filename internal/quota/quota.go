@@ -8,14 +8,15 @@ package quota
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/solvela/muniu/internal/obskit"
 )
 
 // Kind 值域单一事实点(与 config.QuotaKindDecl / keypool.QuotaKindClaudeOAuth 同值;
@@ -130,68 +131,30 @@ func qerrWrap(class string, err error, msg string) *QueryError {
 	return &QueryError{Class: class, Msg: msg + ": " + err.Error(), err: err}
 }
 
-// quotaHTTP 共享客户端;超时由评估循环统一经 ctx 注入。
+// quotaHTTP 共享客户端;超时由评估循环统一经 ctx 注入。取数件已单源 obskit 后,
+// 本包 volc/anthropic 自管响应解析路径仍沿用此共享客户端。
 var quotaHTTP = &http.Client{}
 
-// respLimit 响应体读取上限:额度端点响应极小,防御性截断。
-const respLimit = 1 << 20
-
 // authHeader 形态逐家实证(GLM 官方插件源码为裸 Authorization 值不带 Bearer 前缀,
-// 其余为 Bearer):mode 取 rawAuth/bearer,判定错误归一类。
+// 其余为 Bearer):mode 取 rawAuth/bearer。
+// 取数单源 obskit.FetchJSON(UseNumber 恒开,金额零 float 纪律对齐 balance 侧);
+// 错误转回本包 *QueryError 以保住评估循环 errors.As 消费契约。
 func fetchJSON(ctx context.Context, cl *http.Client, endpoint, key, authMode string, out any) error {
-	if cl == nil {
-		cl = quotaHTTP
+	err := obskit.FetchJSON(ctx, cl, endpoint, key, authMode, "quota", out)
+	if err == nil {
+		return nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return qerr(ClassParse, "quota: 构造请求失败: %v", err)
+	var oe *obskit.Error
+	if errors.As(err, &oe) {
+		return qerr(oe.Class, "%s", oe.Msg)
 	}
-	if authMode == "rawAuth" {
-		req.Header.Set("Authorization", key)
-	} else {
-		req.Header.Set("Authorization", "Bearer "+key)
-	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := cl.Do(req)
-	if err != nil {
-		return qerrWrap(ClassNetwork, err, "quota: 请求上游失败")
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return qerr(ClassCredential, "quota: 上游拒绝凭证 HTTP %d", resp.StatusCode)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return qerr(ClassHTTP, "quota: 上游 HTTP %d", resp.StatusCode)
-	}
-	dec := json.NewDecoder(io.LimitReader(resp.Body, respLimit))
-	if err := dec.Decode(out); err != nil {
-		return qerr(ClassParse, "quota: 响应解析失败: %v", err)
-	}
-	return nil
+	return err
 }
 
 // origin 从 base_url 提取 scheme://host(与 balance.origin 同语义:各家额度端点路径
-// 固定,只继承渠道 base_url 的协议与主机)。
+// 固定,只继承渠道 base_url 的协议与主机);提取逻辑单源 obskit.Origin。
 func origin(baseURL string) string {
-	for i := 0; i < len(baseURL); i++ {
-		if baseURL[i] == '/' && i > 0 && baseURL[i-1] == '/' {
-			rest := baseURL[i+1:]
-			if j := indexSlash(rest); j >= 0 {
-				return baseURL[:i+1+j]
-			}
-			return baseURL
-		}
-	}
-	return baseURL
-}
-
-func indexSlash(s string) int {
-	for i := 0; i < len(s); i++ {
-		if s[i] == '/' {
-			return i
-		}
-	}
-	return -1
+	return obskit.Origin(baseURL)
 }
 
 // parsePercent 剩余口径换算:used 为已用百分比(0-100),返回 100−used。
