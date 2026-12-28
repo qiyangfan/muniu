@@ -1,8 +1,9 @@
 // OAuth 订阅账号管理:账号池列表(凭据脱敏)、手动录入(调试通道)、删除(引用校验)、
 // 授权发起(consent URL 新窗口打开)。凭据原文任何界面不回显;明文落库事实在页头如实披露。
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
 import { KeyRound, Plus, ShieldQuestion } from "lucide-react";
 import { errorMessage } from "../lib/utils";
+import { useApiQuery } from "../lib/use-api-query";
 import { api, type OAuthAccountView } from "../lib/api";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -35,29 +36,20 @@ const ACCOUNT_STATUS: StatusMeta = {
 };
 
 export default function OAuthAccounts() {
-  const [accounts, setAccounts] = useState<OAuthAccountView[] | null>(null);
-  const [flowConfigured, setFlowConfigured] = useState(false);
-  const [err, setErr] = useState("");
-  const [loaded, setLoaded] = useState(false);
+  // 主列表读走 useApiQuery 单源(请求序号守卫由 hook 承载);操作错误仍走独立 actionErr 车道。
+  const fetchAccounts = useCallback(
+    () =>
+      api.oauthAccounts().then((r) => ({
+        accounts: r.accounts ?? [],
+        flowConfigured: r.meta?.flow_configured ?? false,
+      })),
+    [],
+  );
+  const { data, err, loaded, reload } = useApiQuery(fetchAccounts);
+  const flowConfigured = data?.flowConfigured ?? false;
   const [actionErr, setActionErr] = useState("");
   const [notice, setNotice] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<OAuthAccountView | null>(null);
-
-  const reload = useCallback(() => {
-    api
-      .oauthAccounts()
-      .then((r) => {
-        setAccounts(r.accounts ?? []);
-        setFlowConfigured(r.meta?.flow_configured ?? false);
-        setErr("");
-      })
-      .catch((e) => setErr(errorMessage(e)))
-      .finally(() => setLoaded(true));
-  }, []);
-
-  useEffect(() => {
-    reload();
-  }, [reload]);
 
   const remove = async (id: string) => {
     setActionErr("");
@@ -67,7 +59,7 @@ export default function OAuthAccounts() {
       reload();
     } catch (e) {
       setDeleteTarget(null);
-      setActionErr(e instanceof Error ? e.message : "删除失败");
+      setActionErr(errorMessage(e));
     }
   };
 
@@ -79,11 +71,11 @@ export default function OAuthAccounts() {
       window.open(r.authorize_url, "_blank", "noopener");
       setNotice("已打开授权页;完成授权后刷新本页可见最新账号状态");
     } catch (e) {
-      setActionErr(e instanceof Error ? e.message : "发起授权失败");
+      setActionErr(errorMessage(e));
     }
   };
 
-  const rows = accounts ?? [];
+  const rows = data?.accounts ?? [];
 
   return (
     <div className="space-y-4">
@@ -184,7 +176,7 @@ function CreateEntry({
       setOpen(false);
       onDone();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "录入失败");
+      setErr(errorMessage(e));
     } finally {
       setBusy(false);
     }

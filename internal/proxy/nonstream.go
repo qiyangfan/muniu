@@ -3,7 +3,6 @@
 package proxy
 
 import (
-	"context"
 	"errors"
 	"net"
 	"net/http"
@@ -27,53 +26,40 @@ const maxNonStreamBody = 64 << 20
 func (p *Proxy) attemptNonStream(w http.ResponseWriter, r *http.Request, upstream *http.Client,
 	ad adapter.Adapter, out *adapter.Outbound, m *meterState) (bool, failover.ErrorClass) {
 	m.stream, m.normalize = false, ad.NormalizeUsage
-	opCtx, opCancel := context.WithCancel(r.Context())
-	defer opCancel()
-	// 触发标志用原子位，Timer.Stop 不幂等不可作判据；与流式路径同一套判定
-	var firstTokFired atomic.Bool
-	firstTok := time.AfterFunc(p.firstTokenTimeout(m), func() {
-		firstTokFired.Store(true)
-		opCancel()
-	})
-	defer firstTok.Stop()
-
-	upReq, err := p.outboundRequest(r, opCtx, out)
-	if err != nil {
+	iss := p.issueUpstream(w, r, upstream, out, m, nil, func() (bool, failover.ErrorClass) {
 		p.writeError(w, r, protocol.TypeInternal, "internal", "出站请求构造失败")
 		return true, failover.ClassUnknown
+	})
+	// resp 为 nil 即出站阶段已终结:handled=true(已写信封/断连静默)或 false(dial 失败/首 token
+	// 超时,候选循环换道),原样上抛,与旧内联早退逐点一致。
+	if iss.resp == nil {
+		return iss.handled, iss.class
 	}
-	resp, err := upstream.Do(upReq)
-	if err != nil {
-		return p.classifyTransportErr(w, r, err, &firstTokFired, m)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	p.captureQuotaHeaders(m, resp)
+	defer iss.cancel()
+	defer func() { _ = iss.resp.Body.Close() }()
+	p.captureQuotaHeaders(m, iss.resp)
 
-	if resp.StatusCode != http.StatusOK {
-		class := p.absorbNon2xx(r, ad, m, resp, readNon2xxBody(resp), false, false)
+	if iss.resp.StatusCode != http.StatusOK {
+		class := p.absorbNon2xx(r, ad, m, iss.resp, readNon2xxBody(iss.resp), stashNone)
 		return true, class
 	}
 
 	// 2xx：全量缓冲，经适配器基座透传或桥接翻译改写，并抽取 usage 计量
-	respBody, usageRaw, rerr := readAndRewrite(ad, resp)
+	respBody, usageRaw, rerr := readAndRewrite(ad, iss.resp)
 	if rerr != nil {
-		// 上游响应中断或桥接翻译失败：未向客户端写过任何字节，不写头直接归类，
+		// 上游响应中断、超限截断或桥接翻译失败：未向客户端写过任何字节，不写头直接归类，
 		// 交候选循环决定换道或耗尽出信封；写 502 头再换道会产出 502 头加成功体的矛盾响应
-		m.status, m.class = "error", failover.ClassMidStreamFail
+		m.status, m.class = statusError, failover.ClassMidStreamFail
 		p.logger.Warn("非流式响应读取/改写失败", "request_id", loggingRequestID(r.Context()), "error_detail", rerr.Error())
 		return true, failover.ClassMidStreamFail
 	}
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
+	if ct := iss.resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(respBody)
 
-	if len(usageRaw) > 0 && string(usageRaw) != "null" {
-		m.usageFrames = append(m.usageFrames, usageRaw)
-	} else {
-		m.est = true // usage 缺失转本地估算，计价需输入文本见 record
-	}
+	m.absorbUsage(usageRaw) // usage 缺失转本地估算，计价需输入文本见 record
 	m.outBody = respBody
 	return true, ""
 }
@@ -83,10 +69,10 @@ func (p *Proxy) classifyTransportErr(w http.ResponseWriter, r *http.Request, err
 	firstTokFired *atomic.Bool, m *meterState) (bool, failover.ErrorClass) {
 	if r.Context().Err() != nil {
 		// 客户端断连：静默退出，不换道不计失败，判定表口径 context_canceled
-		m.status = "client_cancel"
+		m.status = statusClientCancel
 		return true, failover.ClassContextCanceled
 	}
-	m.status = "error"
+	m.status = statusError
 	if firstTokFired != nil && firstTokFired.Load() {
 		// 首 token 超时，计时器触发取消即为此因
 		p.logger.Warn("上游首 token 超时", "request_id", loggingRequestID(r.Context()), "error_detail", err.Error())

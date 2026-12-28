@@ -9,8 +9,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"sync/atomic"
-	"time"
 
 	"github.com/solvela/muniu/internal/adapter"
 	"github.com/solvela/muniu/internal/failover"
@@ -25,36 +23,30 @@ func (p *Proxy) attemptNativeNonStream(w http.ResponseWriter, r *http.Request,
 	cand failover.Candidate) (bool, failover.ErrorClass) {
 	m.stream, m.normalize, m.nativePath = false, np.NormalizeNativeUsage, true
 	defer func() { p.record(r, nat.model, cand.Model, cand, string(nat.raw), m) }()
-	opCtx, opCancel := context.WithCancel(r.Context())
-	defer opCancel()
-	var firstTokFired atomic.Bool
-	firstTok := time.AfterFunc(p.firstTokenTimeout(m), func() {
-		firstTokFired.Store(true)
-		opCancel()
-	})
-	defer firstTok.Stop()
-
-	upReq, err := p.outboundRequest(r, opCtx, out)
-	if err != nil {
+	iss := p.issueUpstream(w, r, upstream, out, m, nil, func() (bool, failover.ErrorClass) {
 		p.writeError(w, r, protocol.TypeInternal, "internal", "出站请求构造失败")
 		return true, failover.ClassUnknown
+	})
+	// resp 为 nil 即出站阶段已终结:handled=true(已写信封/断连静默)或 false(dial 失败/首 token
+	// 超时,候选循环换道),原样上抛,与旧内联早退逐点一致。
+	if iss.resp == nil {
+		return iss.handled, iss.class
 	}
-	resp, err := upstream.Do(upReq)
-	if err != nil {
-		return p.classifyTransportErr(w, r, err, &firstTokFired, m)
-	}
-	defer func() { _ = resp.Body.Close() }()
+	defer iss.cancel()
+	defer func() { _ = iss.resp.Body.Close() }()
+	resp := iss.resp
 	p.captureQuotaHeaders(m, resp)
 
 	if resp.StatusCode != http.StatusOK {
 		return p.nativeNon2xx(w, r, ad, m, resp)
 	}
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxNonStreamBody))
-	if err != nil {
-		// 上游响应中断：未向客户端写过任何字节，交候选循环，与翻译路径同判定
-		m.status, m.class = "error", failover.ClassMidStreamFail
-		p.logger.Warn("直通非流式响应读取失败", "request_id", loggingRequestID(r.Context()), "error_detail", err.Error())
+	respBody, rerr, truncated := readBodyCapped(resp.Body, maxNonStreamBody)
+	if rerr != nil || truncated {
+		// 上游响应中断或超限截断：未向客户端写过任何字节，交候选循环，与翻译路径同判定
+		// (截断判别补齐了旧实现的 +1 缺口:恰达上限之外的超长 2xx 体不再静默回半包)
+		m.status, m.class = statusError, failover.ClassMidStreamFail
+		p.logger.Warn("直通非流式响应读取失败或超限截断", "request_id", loggingRequestID(r.Context()), "error_detail", readErrDetail(rerr))
 		return true, failover.ClassMidStreamFail
 	}
 	m.absorbNativeBody(nat, respBody)
@@ -71,7 +63,7 @@ func (p *Proxy) attemptNativeNonStream(w http.ResponseWriter, r *http.Request,
 }
 
 // absorbNativeBody 非流式原生体计量：usage 原生形态归一并捕获 responses 响应 id，供亲和回写。
-// Gemini 的原生键为 usageMetadata，其余协议为 usage。
+// usage 键按协议能力表取(gemini 为 usageMetadata,其余协议为 usage),见 lane_caps.go。
 func (m *meterState) absorbNativeBody(nat *inboundNative, respBody []byte) {
 	var probe struct {
 		ID            string          `json:"id"`
@@ -79,15 +71,7 @@ func (m *meterState) absorbNativeBody(nat *inboundNative, respBody []byte) {
 		UsageMetadata json.RawMessage `json:"usageMetadata"` // gemini 原生形态
 	}
 	_ = json.Unmarshal(respBody, &probe)
-	usage := probe.Usage
-	if nat.proto == protocol.InboundGemini {
-		usage = probe.UsageMetadata
-	}
-	if len(usage) > 0 && string(usage) != "null" {
-		m.usageFrames = append(m.usageFrames, usage)
-	} else {
-		m.est = true
-	}
+	m.absorbUsage(nativeUsageOf(nat.proto, probe.Usage, probe.UsageMetadata))
 	if nat.proto == protocol.InboundResponses && probe.ID != "" {
 		m.nativeRespID = probe.ID
 	}
@@ -100,25 +84,18 @@ func (p *Proxy) attemptNativeStream(w http.ResponseWriter, r *http.Request, upst
 	cand failover.Candidate) (bool, failover.ErrorClass) {
 	m.stream, m.normalize, m.nativePath = true, np.NormalizeNativeUsage, true
 	defer func() { p.record(r, nat.model, cand.Model, cand, string(nat.raw), m) }()
-	opCtx, opCancel := context.WithCancel(r.Context())
-	defer opCancel()
-	var firstTokFired atomic.Bool
-	firstTok := time.AfterFunc(p.firstTokenTimeout(m), func() {
-		firstTokFired.Store(true)
-		opCancel()
-	})
-	defer firstTok.Stop()
-
-	upReq, err := p.outboundRequest(r, opCtx, out)
-	if err != nil {
+	iss := p.issueUpstream(w, r, upstream, out, m, nil, func() (bool, failover.ErrorClass) {
 		p.writeError(w, r, protocol.TypeInternal, "internal", "出站请求构造失败")
 		return true, failover.ClassUnknown
+	})
+	// resp 为 nil 即出站阶段已终结:handled=true(已写信封/断连静默)或 false(dial 失败/首 token
+	// 超时,候选循环换道),原样上抛,与旧内联早退逐点一致。
+	if iss.resp == nil {
+		return iss.handled, iss.class
 	}
-	resp, err := upstream.Do(upReq)
-	if err != nil {
-		return p.classifyTransportErr(w, r, err, &firstTokFired, m)
-	}
-	defer func() { _ = resp.Body.Close() }()
+	defer iss.cancel()
+	defer func() { _ = iss.resp.Body.Close() }()
+	resp := iss.resp
 	p.captureQuotaHeaders(m, resp)
 
 	if resp.StatusCode != http.StatusOK {
@@ -126,26 +103,23 @@ func (p *Proxy) attemptNativeStream(w http.ResponseWriter, r *http.Request, upst
 		return p.nativeNon2xx(w, r, ad, m, resp)
 	}
 
-	evCh := startEventReader(resp.Body, opCtx)
-	g := &firstTokGate{firstTokFired: &firstTokFired, firstTok: firstTok, chunkIdle: p.timeouts.ChunkIdle}
+	evCh := startEventReader(resp.Body, iss.opCtx)
+	// 帧间残余定时器的出口回收由 runStreamPump 统一 defer(直通路径补齐了翻译路径的
+	// stopIdle 不变式:首 token 开闸后提前退出不留到 ChunkIdle 的残余定时器)。
+	g := &firstTokGate{firstTokFired: iss.fired, firstTok: iss.firstTok, chunkIdle: p.timeouts.ChunkIdle}
 	ns := &nativeStreamState{nat: nat, cand: cand, np: np}
-	for {
-		select {
-		case <-r.Context().Done():
-			return p.streamClientGone(opCancel, m, g)
-		case <-g.idleC:
-			// 帧间超时即上游僵死：直通域内已透传字节如实终止，不合成非上游形态的帧
-			opCancel()
-			m.status, m.class = "error", failover.ClassMidStreamFail
-			m.est = true
-			return true, failover.ClassMidStreamFail
-		case res, ok := <-evCh:
-			done, handled, class := p.nativeStreamStep(w, r, m, g, ns, res, ok, opCancel)
-			if done {
-				return handled, class
-			}
-		}
-	}
+	return p.runStreamPump(r, iss.opCancel, m, g, evCh,
+		func(res eventResult, ok bool) (done, handled bool, class failover.ErrorClass) {
+			return p.nativeStreamStep(w, r, m, g, ns, res, ok, iss.opCancel)
+		},
+		func() (bool, failover.ErrorClass) { return p.nativeIdleExit(iss.opCancel, m) })
+}
+
+// nativeIdleExit 直通域帧间超时:已透传字节如实终止,不合成非上游形态的帧
+// (状态转移与翻译域 streamIdleAbort 同源,差异仅不写断言帧——信封分域契约)。
+func (p *Proxy) nativeIdleExit(opCancel context.CancelFunc, m *meterState) (bool, failover.ErrorClass) {
+	streamIdleAbortState(opCancel, m)
+	return true, failover.ClassMidStreamFail
 }
 
 // nativeStreamState 直通流的请求级状态：协议、目标候选与适配器能力。
@@ -159,7 +133,7 @@ type nativeStreamState struct {
 // nativeNon2xx 直通路径的非 2xx：归类并暂存原样错误体，不换道类由循环透传。
 func (p *Proxy) nativeNon2xx(w http.ResponseWriter, r *http.Request, ad adapter.Adapter,
 	m *meterState, resp *http.Response) (bool, failover.ErrorClass) {
-	return true, p.absorbNon2xx(r, ad, m, resp, readNon2xxBody(resp), true, false)
+	return true, p.absorbNon2xx(r, ad, m, resp, readNon2xxBody(resp), stashCT)
 }
 
 // nativeStreamStep 处理单个读帧事件；done=false 表示继续 select 下一事件。
@@ -199,7 +173,7 @@ func (p *Proxy) nativeStreamReadErr(w http.ResponseWriter, r *http.Request, m *m
 		return m.streamMidStreamFail() // 上游断流未过首 token，可换道
 	}
 	// 已过首 token：出口为如实终止已透传字节，不合成错误帧
-	m.status, m.class = "error", failover.ClassMidStreamFail
+	m.status, m.class = statusError, failover.ClassMidStreamFail
 	m.est = true
 	return true, failover.ClassMidStreamFail
 }
@@ -302,7 +276,7 @@ func (p *Proxy) nativeStreamFailedFrame(w http.ResponseWriter, r *http.Request, 
 		p.writeEvents(w, g.pending)
 	}
 	p.writeEvent(w, res.raw)
-	m.status, m.class = "error", failover.ClassMidStreamFail
+	m.status, m.class = statusError, failover.ClassMidStreamFail
 	m.est = true
 	return true, true, failover.ClassMidStreamFail
 }
@@ -311,7 +285,7 @@ func (p *Proxy) nativeStreamFailedFrame(w http.ResponseWriter, r *http.Request, 
 func (p *Proxy) nativeBudgetAbort(w http.ResponseWriter, r *http.Request, m *meterState,
 	opCancel context.CancelFunc) (bool, failover.ErrorClass) {
 	opCancel()
-	m.status, m.class = "error", failover.ClassCostBudget
+	m.status, m.class = statusError, failover.ClassCostBudget
 	if len(m.usageFrames) == 0 {
 		m.est = true
 	}
@@ -327,41 +301,15 @@ func (m *meterState) finishNativeStream(ns *nativeStreamState) {
 	m.outBody, m.canonicalBody = ns.wire, m.assembleStreamBody(ns.cand.Model)
 }
 
-// writeUpstreamPassthrough 直通不换道类错误：上游信封原样到达客户端，状态、头、体零改写。
-func (p *Proxy) writeUpstreamPassthrough(w http.ResponseWriter, m *meterState) {
-	if m.upstreamCT != "" {
-		w.Header().Set("Content-Type", m.upstreamCT)
-	} else {
-		w.Header().Set("Content-Type", "application/json")
-	}
-	status := m.upstreamStatus
-	if status == 0 {
-		status = http.StatusBadGateway
-	}
-	w.WriteHeader(status)
-	_, _ = w.Write(m.upstreamBody)
-}
-
 // canonicalFromNative 直通响应转 canonical chat 形态，作为缓存双存的 canonical 侧：
-// messages/gemini 走适配器翻译 RewriteResponse，responses 走受限逆映射；失败返回 nil，
-// 仅降级为跨协议不可命中，不失败请求、不损同构回放。
+// 转换器按协议能力表分发(lane_caps.go),失败返回 nil,仅降级为跨协议不可命中，
+// 不失败请求、不损同构回放。
 func canonicalFromNative(ad adapter.Adapter, proto protocol.InboundProtocol, body []byte) []byte {
-	switch proto {
-	case protocol.InboundMessages, protocol.InboundGemini:
-		canonical, _, err := ad.RewriteResponse(body)
-		if err != nil {
-			return nil
-		}
-		return canonical
-	case protocol.InboundResponses:
-		out, err := protocol.ChatFromResponsesObject(body)
-		if err != nil {
-			return nil
-		}
-		return out
-	default:
+	canon := laneCaps[proto].canonicalNative
+	if canon == nil {
 		return nil
 	}
+	return canon(ad, body)
 }
 
 // responsesEventID 轻量提取 responses 事件的 response.id，粘性亲和回写载体。

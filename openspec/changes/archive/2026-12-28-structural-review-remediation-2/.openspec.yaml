@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-28
+goal: 全仓结构评审全量修复(H1-M17/L 系不留尾巴),六域批次 + 两项开放决策项销案,make check 全绿
+skip_specs: true

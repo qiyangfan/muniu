@@ -297,3 +297,31 @@ func TestCompile_ProbeTimeout(t *testing.T) {
 		t.Fatalf("错误应体现探测超时: %v", err)
 	}
 }
+
+// TestFill_MemoryLimitMiB换算与钳制 MiB 声明经 fill 单点换算为页(64KiB/页),
+// 缺省与硬顶两界行为与 MemoryLimitPages 直填逐字节一致。
+func TestFill_MemoryLimitMiB换算与钳制(t *testing.T) {
+	// 常规换算:1 MiB = 16 页。
+	o := Options{MemoryLimitMiB: 32}
+	o.fill()
+	if o.MemoryLimitPages != 32*memoryPagesPerMiB {
+		t.Fatalf("32MiB 应换算 %d 页, 实得 %d", 32*memoryPagesPerMiB, o.MemoryLimitPages)
+	}
+	// MiB 超页域硬顶:钳到 MaxMemoryLimitPages,不因 uint32 乘法回绕产生小值。
+	o = Options{MemoryLimitMiB: 4096}
+	o.fill()
+	if o.MemoryLimitPages != MaxMemoryLimitPages {
+		t.Fatalf("超硬顶 MiB 应钳到 %d 页, 实得 %d", MaxMemoryLimitPages, o.MemoryLimitPages)
+	}
+	// MiB 未声明(0):pages 直填语义不变,≤0 取缺省。
+	o = Options{}
+	o.fill()
+	if o.MemoryLimitPages != DefaultMemoryLimitPages {
+		t.Fatalf("未声明应取缺省 %d 页, 实得 %d", DefaultMemoryLimitPages, o.MemoryLimitPages)
+	}
+	// MiB 缺省常量与页缺省是同一事实的两种表达,失配即文案与行为漂移。
+	if got := DefaultMemoryLimitMiB * memoryPagesPerMiB; got != DefaultMemoryLimitPages {
+		t.Fatalf("DefaultMemoryLimitMiB(%d) 与 DefaultMemoryLimitPages(%d) 换算失配: %d",
+			DefaultMemoryLimitMiB, DefaultMemoryLimitPages, got)
+	}
+}

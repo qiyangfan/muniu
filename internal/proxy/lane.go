@@ -69,13 +69,11 @@ func (p *Proxy) runLaneCandidates(tw *trackWriter, r *http.Request, topo *topolo
 		pool := topo.pools[cand.Provider]
 		key := pool.Pick(time.Now())
 		if key == nil {
-			st.pool.note(pool.Availability(time.Now()))
-			p.logger.Warn("provider key 池不可用,跳过候选",
-				"request_id", loggingRequestID(r.Context()), "provider", cand.Provider)
+			p.reportPoolSkip(r, pool, cand.Provider, &st.pool)
 			continue
 		}
-		if p.laneBudgetExhausted(st) {
-			p.finishLaneBudgetExhausted(tw, r, st)
+		if p.loopBudgetExhausted(st.deadline, st.attempts) {
+			p.finishBudgetEnvelope(tw, r, st.attempts, st.last)
 			return
 		}
 		releaseTrial, admitted := p.laneAdmitted(cand.Provider)
@@ -84,7 +82,7 @@ func (p *Proxy) runLaneCandidates(tw *trackWriter, r *http.Request, topo *topolo
 		}
 		p.runLaneAttemptHook(cand.Provider)
 		st.attempts++
-		m := &meterState{start: time.Now(), status: "ok", deadline: st.deadline, upstreamKeyID: key.ID}
+		m := &meterState{start: time.Now(), status: statusOK, deadline: st.deadline, upstreamKeyID: key.ID}
 		_, class := p.runLaneAttempt(cand.Provider, pool, key, m, releaseTrial, func() (bool, failover.ErrorClass) {
 			return spec.attempt(cand, key, m)
 		})
@@ -134,15 +132,16 @@ func (p *Proxy) finishLaneExhausted(tw *trackWriter, r *http.Request, st *laneAt
 		return
 	}
 	if lastUpstream != nil {
-		writeUpstreamResponse(tw, lastUpstream.upstreamStatus, lastUpstream.upstreamHeaders, lastUpstream.upstreamBody)
+		writeUpstreamResponse(tw, lastUpstream.upstreamStatus, lastUpstream.upstreamHeaders, "", lastUpstream.upstreamBody)
 		return
 	}
 	if p.finishLanePoolExhausted(tw, r, st) {
 		return
 	}
+	// oauth 唯一跳因显式信封:文案模板与 chat 域同源(skipEnvelopes 表),lane 语境词经 label 插值
 	if st.oauthSkipped && st.last == "" && !st.pool.skipped {
-		p.writeError(tw, r, protocol.TypeBadRequest, oauthLaneUnsupportedCode,
-			"该别名的候选均为 OAuth 订阅渠道,不支持 "+spec.label+",请为别名配置非 oauth 候选")
+		e := skipEnvelopes[skipOAuth]
+		p.writeError(tw, r, e.typ, e.code, skipEnvelopeMsg(e, " "+spec.label))
 		return
 	}
 	msg := spec.allFailedMsg
@@ -196,29 +195,51 @@ func (p *Proxy) runLaneAttemptHook(provider string) {
 	}
 }
 
-// laneBudgetExhausted 首 token 前阶段预算是否已用尽。
-func (p *Proxy) laneBudgetExhausted(st *laneAttemptState) bool {
-	if !st.deadline.IsZero() && !time.Now().Before(st.deadline) {
+// loopBudgetExhausted 首 token 前阶段预算是否已用尽(chat 与 lane 两条候选循环共用)。
+func (p *Proxy) loopBudgetExhausted(deadline time.Time, attempts int) bool {
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
 		return true
 	}
-	return p.timeouts.MaxAttempts > 0 && st.attempts >= p.timeouts.MaxAttempts
+	return p.timeouts.MaxAttempts > 0 && attempts >= p.timeouts.MaxAttempts
 }
 
-// finishLaneBudgetExhausted 预算命中:不再发起上游调用,给 504 自解释信封。
-func (p *Proxy) finishLaneBudgetExhausted(tw *trackWriter, r *http.Request, st *laneAttemptState) {
+// finishBudgetEnvelope 预算命中:不再发起上游调用,给 504 自解释信封(chat/lane 共用)。
+func (p *Proxy) finishBudgetEnvelope(tw *trackWriter, r *http.Request, attempts int, last failover.ErrorClass) {
 	if tw.committed {
 		return
 	}
 	p.writeError(tw, r, protocol.TypeTimeout, "failover_budget_exhausted",
-		fmt.Sprintf("首 token 前换道预算已用尽(尝试 %d 次,最后错误: %s)", st.attempts, st.last))
+		fmt.Sprintf("首 token 前换道预算已用尽(尝试 %d 次,最后错误: %s)", attempts, last))
+}
+
+// reportPoolSkip 候选因 key 池不可用跳过的统一留痕单点:池可用性采样入 tracker、
+// keypool_exhausted 告警与 Warn 日志。chat 与 lane 两条候选循环共用,lane 侧由此获得
+// 与 chat 同口径的告警(此前只有日志,行为对齐修复)。
+func (p *Proxy) reportPoolSkip(r *http.Request, pool *keypool.Pool, provider string, tracker *poolSkipTracker) {
+	tracker.note(pool.Availability(time.Now()))
+	p.alerts.Emit("keypool_exhausted:"+provider, "warning",
+		"provider "+provider+" key 池不可用(全部冷却/禁用)")
+	p.logger.Warn("provider key 池不可用,跳过候选",
+		"request_id", loggingRequestID(r.Context()), "provider", provider)
+}
+
+// finishPoolExhaustedIf 全候选仅因 key 池不可用跳过且无真实上游错误时按 429/503 分级写信封;
+// chat 与 lane 耗尽出口共用。「唯一跳因」前置判定由调用方把关(chat=soleSkip(skipOther),
+// lane=无 oauth 跳过),两侧前置形态本就不同,不强行抹平。
+func (p *Proxy) finishPoolExhaustedIf(tw *trackWriter, r *http.Request, pool poolSkipTracker,
+	last failover.ErrorClass) bool {
+	if !pool.skipped || last != "" {
+		return false
+	}
+	return p.writePoolExhausted(tw, r, pool.earliest, pool.allRate)
 }
 
 // finishLanePoolExhausted 全候选仅因 key 池不可用而跳过时按限频/不可用分级;返回是否已写响应。
 func (p *Proxy) finishLanePoolExhausted(tw *trackWriter, r *http.Request, st *laneAttemptState) bool {
-	if !st.pool.skipped || st.last != "" || st.oauthSkipped {
+	if st.oauthSkipped {
 		return false
 	}
-	return p.writePoolExhausted(tw, r, st.pool.earliest, st.pool.allRate)
+	return p.finishPoolExhaustedIf(tw, r, st.pool, st.last)
 }
 
 // writePoolExhausted key 池耗尽信封(chat 与 lane 共用文案):按全限频/一般不可用分级。

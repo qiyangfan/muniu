@@ -3,6 +3,7 @@ package balance
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -11,8 +12,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"modernc.org/sqlite"
 
 	"github.com/solvela/muniu/internal/alerting"
 	"github.com/solvela/muniu/internal/store"
@@ -621,7 +625,11 @@ func TestObserve_逐key衰减按归因消耗(t *testing.T) {
 	if err := store.InsertUsageBatch(context.Background(), env.db, rows); err != nil {
 		t.Fatalf("种消耗行: %v", err)
 	}
-	_, keys := env.svc.observe(context.Background(), "ch", now)
+	snapRows, err := store.ListBalanceSnapshots(context.Background(), env.db, "ch")
+	if err != nil {
+		t.Fatalf("读快照: %v", err)
+	}
+	_, keys := env.svc.observe(context.Background(), "ch", snapRows, now)
 	byKey := map[string]KeyBalance{}
 	for _, kb := range keys {
 		byKey[kb.KeyID] = kb
@@ -631,5 +639,165 @@ func TestObserve_逐key衰减按归因消耗(t *testing.T) {
 	}
 	if byKey["k2"].SpendCredits != 50 {
 		t.Fatalf("k2 应只衰减自身归因消耗 50(估算行排除): %+v", byKey["k2"])
+	}
+}
+
+// ---- M17 读放大守卫:driver 层最小计数桩 ----
+
+// snapshotCountDriver 包装真 sqlite 驱动,统计 SELECT provider_balances 的查询次数;
+// store 函数为包级直连(无接口缝),计数只能在 database/sql 驱动层拦截。
+var (
+	countOnce     sync.Once
+	snapshotReads atomic.Int64
+)
+
+// snapshotCountDriver 驱动包装;Open 逐连接包一层 conn。
+type snapshotCountDriver struct{ inner driver.Driver }
+
+func (d *snapshotCountDriver) Open(name string) (driver.Conn, error) {
+	inner, err := d.inner.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &snapshotCountConn{inner: inner}, nil
+}
+
+func isSnapshotSelect(q string) bool {
+	low := strings.ToLower(strings.TrimSpace(q))
+	return strings.HasPrefix(low, "select") && strings.Contains(low, "from provider_balances")
+}
+
+// snapshotCountConn 拦截 Query 路径计数;database/sql 对 QueryContext 优先走
+// QueryerContext,兜底 Prepare 路径(包装 stmt)同样计数,两条路径不重不漏。
+type snapshotCountConn struct{ inner driver.Conn }
+
+func (c *snapshotCountConn) Prepare(q string) (driver.Stmt, error) {
+	st, err := c.inner.Prepare(q)
+	if err != nil {
+		return nil, err
+	}
+	return &snapshotCountStmt{inner: st, q: q}, nil
+}
+
+func (c *snapshotCountConn) Close() error { return c.inner.Close() }
+
+// Begin 是 driver.Conn 契约必需方法;inner 转发保留旧接口兜底,modernc 实际走 ConnBeginTx。
+func (c *snapshotCountConn) Begin() (driver.Tx, error) {
+	return c.inner.Begin() //nolint:staticcheck // 兜底转发,见上注释
+}
+
+func (c *snapshotCountConn) QueryContext(ctx context.Context, q string,
+	args []driver.NamedValue) (driver.Rows, error) {
+	if isSnapshotSelect(q) {
+		snapshotReads.Add(1)
+	}
+	if qe, ok := c.inner.(driver.QueryerContext); ok {
+		return qe.QueryContext(ctx, q, args)
+	}
+	st, err := c.inner.Prepare(q)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = st.Close() }()
+	vals := make([]driver.Value, len(args))
+	for i, a := range args {
+		vals[i] = a.Value
+	}
+	return st.Query(vals) //nolint:staticcheck // Prepare 兜底路径的旧接口转发,见 snapshotCountConn 注释
+}
+
+type snapshotCountStmt struct {
+	inner driver.Stmt
+	q     string
+}
+
+func (s *snapshotCountStmt) Close() error { return s.inner.Close() }
+
+func (s *snapshotCountStmt) NumInput() int { return s.inner.NumInput() }
+
+func (s *snapshotCountStmt) Exec(args []driver.Value) (driver.Result, error) {
+	return s.inner.Exec(args) //nolint:staticcheck // driver.Stmt 契约必需方法,兜底转发
+}
+
+func (s *snapshotCountStmt) Query(args []driver.Value) (driver.Rows, error) {
+	if isSnapshotSelect(s.q) {
+		snapshotReads.Add(1)
+	}
+	return s.inner.Query(args) //nolint:staticcheck // driver.Stmt 契约必需方法,兜底转发
+}
+
+// TestEvaluateProvider_单渠道一次评估快照读库一次 M17 读放大守卫:查询落库后的快照
+// 单读分发给源错误判定/估算/骤降转移,单渠道一次评估对 provider_balances 恰好读 1 次
+// (此前 evaluateSourceError/observe/cliffTransitionsOf 各读一次)。
+func TestEvaluateProvider_单渠道一次评估快照读库一次(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "count.db")
+	// 真库先行建 schema(migrate 为 store 私有),随即让位给计数连接
+	realDB, err := store.Open(ctx, path)
+	if err != nil {
+		t.Fatalf("开真库: %v", err)
+	}
+	if err := realDB.Close(); err != nil {
+		t.Fatalf("关真库: %v", err)
+	}
+	countOnce.Do(func() {
+		sql.Register("balance-snapshot-count", &snapshotCountDriver{inner: &sqlite.Driver{}})
+	})
+	countDB, err := sql.Open("balance-snapshot-count",
+		path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)")
+	if err != nil {
+		t.Fatalf("开计数库: %v", err)
+	}
+	t.Cleanup(func() { _ = countDB.Close() })
+	countDB.SetMaxOpenConns(1) // 与 store.Open 同纪律:单文件库单连接
+
+	stub := newBalanceStub(t, 200, `{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"110.00"}]}`)
+	svc := NewService(ctx, Options{
+		DB:     countDB,
+		Logger: testLogger(t),
+		Now:    func() time.Time { return time.Now() },
+		Sources: func() map[string]ChannelBinding {
+			return map[string]ChannelBinding{"ds": {
+				Kind:    SourceDeepseek,
+				Querier: mustQuerier(t, SourceDeepseek, stub.URL),
+				Keys:    []ChannelKey{{ID: "D1", Value: "sk-1"}},
+			}}
+		},
+	})
+	t.Cleanup(func() { svc.Close() })
+	seedUsageDB(t, countDB, "ds", 7, 10_000_000_000)
+
+	before := snapshotReads.Load()
+	svc.evaluateProvider(ctx, "ds")
+	if got := snapshotReads.Load() - before; got != 1 {
+		t.Fatalf("单渠道一次评估应恰好读 provider_balances 1 次,实际 %d 次", got)
+	}
+	// 评估确实完成:查询落库 + 告警状态经单读分发后整表 upsert
+	snapRows, err := store.ListBalanceSnapshots(ctx, countDB, "ds")
+	if err != nil || len(snapRows) != 1 || snapRows[0].BalanceCredits == nil || *snapRows[0].BalanceCredits != 110_000_000_000 {
+		t.Fatalf("快照落库失真: %+v %v", snapRows, err)
+	}
+	states, err := store.ListAlertStates(ctx, countDB, "ds")
+	if err != nil || len(states) == 0 {
+		t.Fatalf("估算/状态机未随单读推进: %v %+v", err, states)
+	}
+}
+
+// seedUsageDB 独立于 testEnv 的消耗行种子(计数桩测试无 env 包装)。
+func seedUsageDB(t *testing.T, db *sql.DB, provider string, days int, perDay int64) {
+	t.Helper()
+	now := time.Now()
+	rows := make([]store.UsageRow, 0, days)
+	for i := 0; i < days; i++ {
+		rows = append(rows, store.UsageRow{
+			ID: uuidLike(provider, i) + "-c", RequestID: "r", TenantID: "t", APIKeyID: "k",
+			Provider: provider, ModelAlias: "m", UpstreamModel: "m",
+			Status: "ok", CostCredits: perDay, Currency: "CNY",
+			CreatedAt: now.AddDate(0, 0, -i).Truncate(time.Hour),
+		})
+	}
+	if err := store.InsertUsageBatch(context.Background(), db, rows); err != nil {
+		t.Fatalf("种子消耗行: %v", err)
 	}
 }

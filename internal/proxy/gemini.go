@@ -48,8 +48,16 @@ func (p *Proxy) HandlerGemini() http.Handler {
 			return
 		}
 		nw := &geminiNonStreamWriter{
-			bufferedNonStreamCore: bufferedNonStreamCore{ResponseWriter: w, bufferErrors: true},
-			modelVersion:          pathModel,
+			bufferedNonStreamCore: bufferedNonStreamCore{
+				ResponseWriter: w, bufferErrors: true,
+				rewriteSuccess: func(body []byte) []byte {
+					if rewritten, err := protocol.GenerateContentResponseFromChat(body, pathModel); err == nil {
+						return rewritten
+					}
+					return body
+				},
+			},
+			modelVersion: pathModel,
 		}
 		defer nw.flush()
 		p.handleChat(nw, r2)
@@ -175,20 +183,18 @@ type geminiNonStreamWriter struct {
 	modelVersion string
 }
 
-// flush 在委托返回后执行：翻译路径 200 成功体改写为 GenerateContentResponse，错误信封
-// OpenAI 形态改写为 Gemini 形态（SDK error.message 可读，解析失败宁原样透传）；直通已恒等直写，无缓冲。
+// flush 在委托返回后执行：200 成功体经 rewriteSuccess 钩子改写(core 通用 flush 单点);
+// bufferErrors 变体的错误信封改写分支保留——OpenAI 形态改写为 Gemini 形态
+// （SDK error.message 可读，解析失败宁原样透传）；直通已恒等直写，无缓冲。
 func (w *geminiNonStreamWriter) flush() {
+	if w.status == http.StatusOK {
+		w.writeSuccessTranslated()
+		return
+	}
 	if w.native {
 		return
 	}
 	out := w.body.Bytes()
-	if w.status == http.StatusOK {
-		if rewritten, err := protocol.GenerateContentResponseFromChat(out, w.modelVersion); err == nil {
-			out = rewritten
-		}
-		_, _ = w.ResponseWriter.Write(out)
-		return
-	}
 	var probe struct {
 		Error struct {
 			Message string `json:"message"`
@@ -239,18 +245,9 @@ func (w *geminiStreamWriter) rewriteResidual() {
 	if len(w.tail) == 0 {
 		return
 	}
-	var probe struct {
-		Error *struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(bytes.TrimSpace(w.tail), &probe) == nil && probe.Error != nil {
-		msg := probe.Error.Message
-		if msg == "" {
-			msg = "上游处理失败"
-		}
-		code, status := geminiStatusOf(probe.Error.Type)
+	// 探测与兜底文案共用 sse 层单源(probeSSEErrorFallback+pipelineFailedMsg)。
+	if msg, errType, ok := probeSSEErrorFallback(string(bytes.TrimSpace(w.tail)), pipelineFailedMsg); ok {
+		code, status := geminiStatusOf(errType)
 		// 必须直写底层 ResponseWriter：经 wrapper 会再次进入 tail 缓冲被丢弃，finish 语义即最后一步
 		writeGeminiErrorRaw(w.ResponseWriter, code, msg, status)
 	} else {
@@ -268,14 +265,7 @@ func (w *geminiStreamWriter) finishClean() {
 	w.complete()
 }
 
-// finish 委托返回后兜底：直通模式零兜底（上游形态已原样转发，不合成任何帧）。
-// 管道在流开始前失败时 writeError 写单行 JSON 信封、无 \n\n 分隔，tail 残留即信封，
-// 改写为 Gemini error JSON，状态码已由 WriteHeader 直写。
-// 流已开始的三态各有既定出口：断流走 writeStreamAbort 错误帧，干净关流走 finishClean 终帧，
-// 客户端断连则对端不可达；经此函数时 finished 或 tail 已定型，无第三种合成。
-func (w *geminiStreamWriter) finish() {
-	if w.finished || w.native {
-		return
-	}
-	w.rewriteResidual()
-}
+// interrupted 流已开始未收尾的断流兜底:gemini 返回 nil 即零合成——断流上游已透传
+// 失败帧或已按 feedFrame 诚实映射,客户端断连则对端不可达,不存在 finish 期第四种合成
+// (finish 单模板经 sink 注入,rewriteResidual 分支由 !created 守卫承担)。
+func (w *geminiStreamWriter) interrupted() []byte { return nil }

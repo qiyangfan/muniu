@@ -80,7 +80,8 @@ func For(kind string, cfg SourceConfig) (Querier, error) {
 }
 
 // ForWithClient 同 For,但绑定渠道出站 client(渠道声明代理时由装配层注入);nil = 共享
-// balanceHTTP(现状语义)。渠道代理覆盖余额查询面,与推理/探针同纪律。
+// obskit.DefaultHTTP(与旧 balanceHTTP 同为零值 client,现状语义)。渠道代理覆盖余额
+// 查询面,与推理/探针同纪律。
 func ForWithClient(kind string, cfg SourceConfig, cl *http.Client) (Querier, error) {
 	switch kind {
 	case SourceNone, SourceManual:

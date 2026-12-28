@@ -8,15 +8,15 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/solvela/muniu/internal/obskit"
 )
 
 // OAuth 账号状态值域:active 可调度;auth_failed 终态(刷新被拒,重新授权恢复)。
+// active 值与 store.StatusActive 同源(行状态词表单源),auth_failed 为本表专有终态。
 const (
-	OAuthStatusActive     = "active"
+	OAuthStatusActive     = StatusActive
 	OAuthStatusAuthFailed = "auth_failed"
 )
 
@@ -75,8 +75,9 @@ func CreateOAuthAccount(ctx context.Context, db *sql.DB, r OAuthAccountRow) erro
 		r.ID, r.ProviderType, r.Status, r.AccessToken, r.RefreshToken, oauthTime(r.ExpiresAt),
 		r.StatusReason, oauthTime(r.CreatedAt), oauthTime(r.UpdatedAt))
 	if err != nil {
-		// 唯一键冲突单独成哨兵(admin_users 先例):其余 DB 故障不得伪装成「已存在」
-		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		// 唯一键冲突单独成哨兵(admin_users 先例):其余 DB 故障不得伪装成「已存在」;
+		// 判定走 isUniqueViolation 结果码分类器,与 admin 侧同一单源
+		if isUniqueViolation(err) {
 			return ErrOAuthAccountExists
 		}
 		return fmt.Errorf("store: 建 oauth 账号 %s: %w", r.ID, err)

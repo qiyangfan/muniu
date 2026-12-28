@@ -571,15 +571,13 @@ func newRuntimeDeps(ctx context.Context, cfg *config.Config, logger *slog.Logger
 	}
 	alerts := newAlerting(ctx, cfg, db, logger)
 	pipeline := newMeteringPipeline(ctx, cfg, db, alerts, logger, controlClient)
-	tpm, recorder, shared, err := newRateLimit(cfg, logger)
+	tpm, recorder, shared, err := ratelimit.For(cfg.RateLimit.Backend, cfg.RateLimit.RedisAddr, logger)
 	if err != nil {
 		return runtimeDeps{}, err
 	}
 	registry := adapter.NewRegistry()
-	settlement := strings.ToUpper(cfg.Metering.Settlement)
-	if settlement == "" {
-		settlement = metering.DefaultSettlement
-	}
+	// settlement 缺省与大写归一已在 config.validate 物化，直读。
+	settlement := cfg.Metering.Settlement
 	buildPool := newPoolBuilder(ctx, db, registry, logger, settlement)
 	pools, err := buildAllPools(cfg.Providers, buildPool)
 	if err != nil {
@@ -707,31 +705,6 @@ func newMeteringPipeline(
 		opts.Buffer = metering.NewBufferStore(ctx, db, cfg.Metering.BufferCapacity)
 	}
 	return metering.NewPipeline(ctx, db, opts, logger)
-}
-
-// newRateLimit 选择限流计数后端：inmem 缺省（实例自治，零变更）；redis 为集群共享视图。
-func newRateLimit(cfg *config.Config, logger *slog.Logger) (
-	*ratelimit.TPM, ratelimit.TPMRecorder, ratelimit.SharedBackend, error,
-) {
-	tpm := ratelimit.NewTPM()
-	var sharedBackend ratelimit.SharedBackend
-	var recorder ratelimit.TPMRecorder = tpm
-	var tenantRecorder ratelimit.TenantTPMRecorder = tpm
-	switch cfg.RateLimit.Backend {
-	case "", "inmem":
-	case "redis":
-		if cfg.RateLimit.RedisAddr == "" {
-			return nil, nil, nil, errors.New("ratelimit.backend=redis 需要配置 ratelimit.redis_addr")
-		}
-		shared := ratelimit.NewRedisBackend(cfg.RateLimit.RedisAddr, logger)
-		sharedBackend = shared
-		recorder = shared
-		tenantRecorder = shared
-		logger.Info("限流共享视图启用(redis)", "addr", cfg.RateLimit.RedisAddr)
-	default:
-		return nil, nil, nil, fmt.Errorf("ratelimit.backend 须为 inmem|redis,got %s", cfg.RateLimit.Backend)
-	}
-	return tpm, ratelimit.CompositeRecorder{Key: recorder, Tenant: tenantRecorder}, sharedBackend, nil
 }
 
 // newPoolBuilder 构造池装配闭包：启动装配与拓扑热替换共用同一份解析/注册逻辑。
@@ -883,7 +856,7 @@ func buildAllPools(
 type pricingAssembly struct {
 	settlement   string
 	fxMilli      int64
-	staticDefs   map[string]staticPricing
+	staticDefs   map[string]metering.StaticPricing
 	rebuild      func() (map[string]*metering.PricingTable, error)
 	dir          *metering.PricingDirectory
 	imageDir     *metering.ImagePriceDirectory
@@ -893,24 +866,26 @@ type pricingAssembly struct {
 
 // newPricingAssembly 在加载期把 YAML 价目一次性换算为 credit 整数，全程零浮点；
 // 分时段倍率窗同样预先算出各窗有效三段价。
-// credit 锚定本位币（缺省 CNY），异币种报价按 fx_usd_cny_milli 在此一次性换算，热路径只查表。
-// YAML 为静态兜底，model_pricing 表为运营覆盖；本位币空值在此补 CNY（validate 只校验不写回）。
+// credit 锚定本位币（缺省 CNY，已在 validate 物化），异币种报价按 fx_usd_cny_milli
+// 在此一次性换算，热路径只查表。YAML 为静态兜底，model_pricing 表为运营覆盖。
 func newPricingAssembly(ctx context.Context, cfg *config.Config, db *sql.DB) (pricingAssembly, error) {
-	settlement := strings.ToUpper(cfg.Metering.Settlement)
-	if settlement == "" {
-		settlement = metering.DefaultSettlement
-	}
+	// settlement 缺省与大写归一已在 config.validate 物化，直读。
+	settlement := cfg.Metering.Settlement
 	fx := cfg.Metering.FXUSDCNYMilli
-	staticDefs := make(map[string]staticPricing, len(cfg.Pricing))
+	staticDefs := make(map[string]metering.StaticPricing, len(cfg.Pricing))
 	for alias, pr := range cfg.Pricing {
-		sp, err := parseStaticPricing(alias, pr)
+		sp, err := metering.ParseStaticPricing(alias, metering.HumanPrice{
+			Currency: pr.Currency, Input: pr.Input, CachedInput: pr.CachedInput,
+			VisionInput: pr.VisionInput, Output: pr.Output, Timezone: pr.Timezone,
+			TimeWindows: humanWindows(pr.TimeWindows),
+		})
 		if err != nil {
 			return pricingAssembly{}, err
 		}
 		staticDefs[alias] = sp
 	}
 	rebuild := func() (map[string]*metering.PricingTable, error) {
-		return buildPricingTables(ctx, db, staticDefs, settlement, fx)
+		return metering.BuildPricingTables(ctx, db, staticDefs, settlement, fx)
 	}
 	tables, err := rebuild()
 	if err != nil {
@@ -932,86 +907,12 @@ func newPricingAssembly(ctx context.Context, cfg *config.Config, db *sql.DB) (pr
 	}, nil
 }
 
-// parseStaticPricing 解析单条 YAML 价目：三段价、时区与倍率窗。
-func parseStaticPricing(alias string, pr config.Price) (staticPricing, error) {
-	inMicro, err := metering.ParsePrice(pr.Input)
-	if err != nil {
-		return staticPricing{}, fmt.Errorf("pricing[%s].input: %w", alias, err)
-	}
-	outMicro, err := metering.ParsePrice(pr.Output)
-	if err != nil {
-		return staticPricing{}, fmt.Errorf("pricing[%s].output: %w", alias, err)
-	}
-	cachedMicro, err := parseOptionalPrice(alias, "cached_input", pr.CachedInput)
-	if err != nil {
-		return staticPricing{}, err
-	}
-	visionMicro, err := parseOptionalPrice(alias, "vision_input", pr.VisionInput)
-	if err != nil {
-		return staticPricing{}, err
-	}
-	def := metering.Pricing{
-		Currency:               strings.ToUpper(pr.Currency),
-		InputCreditsPerM:       inMicro,
-		CachedInputCreditsPerM: cachedMicro,
-		VisionInputCreditsPerM: visionMicro,
-		OutputCreditsPerM:      outMicro,
-	}
-	zone := time.UTC
-	if pr.Timezone != "" {
-		zone, err = metering.ParseZoneOffset(pr.Timezone)
-		if err != nil {
-			return staticPricing{}, fmt.Errorf("pricing[%s].timezone: %w", alias, err)
-		}
-	}
-	specs, err := parseTimeWindows(alias, pr.TimeWindows)
-	if err != nil {
-		return staticPricing{}, err
-	}
-	return staticPricing{def: def, zone: zone, specs: specs}, nil
-}
-
-// parseOptionalPrice 解析可选价目字段：空串表示走既有的缺省回落语义。
-func parseOptionalPrice(alias, field, raw string) (int64, error) {
-	if raw == "" {
-		return 0, nil
-	}
-	v, err := metering.ParsePrice(raw)
-	if err != nil {
-		return 0, fmt.Errorf("pricing[%s].%s: %w", alias, field, err)
-	}
-	return v, nil
-}
-
-// parseTimeWindows 解析分时段倍率窗。
-func parseTimeWindows(alias string, windows []config.PriceWindow) ([]metering.WindowSpec, error) {
-	specs := make([]metering.WindowSpec, 0, len(windows))
-	for _, tw := range windows {
-		s, e, err := metering.ParseWindowMinutes(tw.Window)
-		if err != nil {
-			return nil, fmt.Errorf("pricing[%s]: %w", alias, err)
-		}
-		bp, err := metering.ParseMultiplier(tw.Multiplier)
-		if err != nil {
-			return nil, fmt.Errorf("pricing[%s]: %w", alias, err)
-		}
-		specs = append(specs, metering.WindowSpec{StartMin: s, EndMin: e, BasisPoints: bp})
-	}
-	return specs, nil
-}
-
-// staticPricingView 生成管理面读侧的 yaml 来源行视图。
-func staticPricingView(defs map[string]staticPricing) map[string]admin.StaticEntry {
-	out := make(map[string]admin.StaticEntry, len(defs))
-	for alias, sp := range defs {
-		wins := make([]admin.PricingWindowView, 0, len(sp.specs))
-		for _, spec := range sp.specs {
-			wins = append(wins, admin.PricingWindowView{
-				Window:     formatClockMinutes(spec.StartMin) + "-" + formatClockMinutes(spec.EndMin),
-				Multiplier: metering.FormatMultiplier(spec.BasisPoints),
-			})
-		}
-		out[alias] = admin.StaticEntry{Def: sp.def, Timezone: sp.zone.String(), TimeWindows: wins}
+// humanWindows config.PriceWindow → metering.HumanWindow（metering 不 import config，
+// 字段镜像抄送发生在装配层）。
+func humanWindows(windows []config.PriceWindow) []metering.HumanWindow {
+	out := make([]metering.HumanWindow, 0, len(windows))
+	for _, w := range windows {
+		out = append(out, metering.HumanWindow{Window: w.Window, Multiplier: w.Multiplier})
 	}
 	return out
 }
@@ -1040,15 +941,12 @@ func newSemanticCache(
 	return cache, embedKey, late, nil
 }
 
-// tenantSwitch 租户语义缓存开关（租户行缺失或查询失败按关闭处理）。
+// tenantSwitch 租户语义缓存开关；缺行(ErrNotFound)与查询故障一并按关闭处理——
+// 语义缓存是增益路径，失败关闭，与原内联 SQL 的 err→false 语义等价。
 func tenantSwitch(db *sql.DB) func(context.Context, string) bool {
 	return func(ctx context.Context, tenantID string) bool {
-		var en int64
-		if err := db.QueryRowContext(ctx,
-			`SELECT semantic_cache_enabled FROM tenants WHERE id = ?`, tenantID).Scan(&en); err != nil {
-			return false
-		}
-		return en == 1
+		en, err := store.TenantSemanticCacheEnabled(ctx, db, tenantID)
+		return err == nil && en
 	}
 }
 
@@ -1065,26 +963,22 @@ func newPluginRegistry(ctx context.Context, cfg *config.Config, logger *slog.Log
 	return reg, nil
 }
 
-// registerPlugin 读取插件二进制并登记。
+// registerPlugin 读取插件二进制并登记；MiB→页换算与硬顶钳制在 plugin.Options.fill 单点完成。
 func registerPlugin(ctx context.Context, reg *plugin.Registry, pc config.PluginCfg, logger *slog.Logger) error {
 	bin, err := os.ReadFile(pc.Path)
 	if err != nil {
 		return fmt.Errorf("插件 %s 读取失败: %w", pc.Name, err)
 	}
-	mib := pc.MemoryLimitMiB
-	if mib == 0 {
-		mib = plugin.DefaultMemoryLimitPages * 64 / 1024 // 由 ResourceDefaults 推导 MiB，缺省调整时两处不漂移
-	}
 	if _, _, err := reg.Register(ctx, plugin.Options{
-		Name:             pc.Name,
-		Binary:           bin,
-		Config:           pc.Config,
-		Enabled:          pc.Enabled != nil && *pc.Enabled,
-		FailOpen:         pc.FailOpen,
-		TimeoutMs:        pc.TimeoutMs,
-		MemoryLimitPages: uint32(mib) * 16, // 64KiB/页
-		PoolSize:         pc.PoolSize,
-		Logger:           logger,
+		Name:           pc.Name,
+		Binary:         bin,
+		Config:         pc.Config,
+		Enabled:        pc.Enabled != nil && *pc.Enabled,
+		FailOpen:       pc.FailOpen,
+		TimeoutMs:      pc.TimeoutMs,
+		MemoryLimitMiB: uint32(pc.MemoryLimitMiB), //nolint:gosec // config 校验已限 0..256(validate.go),0=plugin 缺省;fill 统一换算为页
+		PoolSize:       pc.PoolSize,
+		Logger:         logger,
 	}); err != nil {
 		return fmt.Errorf("插件 %s 注册失败: %w", pc.Name, err)
 	}

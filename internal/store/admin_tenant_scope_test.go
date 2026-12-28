@@ -120,6 +120,11 @@ func TestMigration0023_升级backfill存量GLOBAL(t *testing.T) {
 func TestSetAdminPrincipalScope_整包替换与校验(t *testing.T) {
 	db := openAdminDB(t)
 	ctx := context.Background()
+	// 直调底层补丁入口(生产零调用的 SetAdminPrincipalScope 包装已删,覆盖等价)
+	setScope := func(subject, scope string, ids []string) error {
+		return PatchAdminPrincipalFields(ctx, db, subject,
+			AdminPrincipalPatch{Scope: &scope, TenantIDs: &ids})
+	}
 	if _, err := ResolveAdminPrincipal(ctx, db, "keycloak:s", "张三", "2026-11-23T00:00:00Z"); err != nil {
 		t.Fatal(err)
 	}
@@ -140,13 +145,13 @@ func TestSetAdminPrincipalScope_整包替换与校验(t *testing.T) {
 	}
 
 	// 授予 [default,t2] 后整包替换为 [t3],旧绑定立即不可见。
-	if err := SetAdminPrincipalScope(ctx, db, "keycloak:s", "TENANT", []string{defaultTenant, t2}); err != nil {
+	if err := setScope("keycloak:s", "TENANT", []string{defaultTenant, t2}); err != nil {
 		t.Fatal(err)
 	}
 	if ids, err := AdminPrincipalTenants(ctx, db, "keycloak:s"); err != nil || len(ids) != 2 {
 		t.Fatalf("绑定应为 2 个: %v %v", ids, err)
 	}
-	if err := SetAdminPrincipalScope(ctx, db, "keycloak:s", "TENANT", []string{t3}); err != nil {
+	if err := setScope("keycloak:s", "TENANT", []string{t3}); err != nil {
 		t.Fatal(err)
 	}
 	if ids, _ := AdminPrincipalTenants(ctx, db, "keycloak:s"); len(ids) != 1 || ids[0] != t3 {
@@ -154,29 +159,29 @@ func TestSetAdminPrincipalScope_整包替换与校验(t *testing.T) {
 	}
 
 	// 重复 id 去重,空集撤销进入待授权态。
-	if err := SetAdminPrincipalScope(ctx, db, "keycloak:s", "TENANT", []string{t3, t3}); err != nil {
+	if err := setScope("keycloak:s", "TENANT", []string{t3, t3}); err != nil {
 		t.Fatal(err)
 	}
 	if ids, _ := AdminPrincipalTenants(ctx, db, "keycloak:s"); len(ids) != 1 {
 		t.Fatalf("重复绑定应去重: %v", ids)
 	}
-	if err := SetAdminPrincipalScope(ctx, db, "keycloak:s", "TENANT", nil); err != nil {
+	if err := setScope("keycloak:s", "TENANT", nil); err != nil {
 		t.Fatal(err)
 	}
 	if ids, _ := AdminPrincipalTenants(ctx, db, "keycloak:s"); len(ids) != 0 {
 		t.Fatalf("空集应清空绑定: %v", ids)
 	}
 
-	if err := SetAdminPrincipalScope(ctx, db, "keycloak:s", "GLOBAL", []string{t3}); !IsBusiness(err) {
+	if err := setScope("keycloak:s", "GLOBAL", []string{t3}); !IsBusiness(err) {
 		t.Fatalf("GLOBAL 带绑定应业务拒绝: %v", err)
 	}
-	if err := SetAdminPrincipalScope(ctx, db, "keycloak:s", "BOGUS", nil); !IsBusiness(err) {
+	if err := setScope("keycloak:s", "BOGUS", nil); !IsBusiness(err) {
 		t.Fatalf("未知 scope 应业务拒绝: %v", err)
 	}
-	if err := SetAdminPrincipalScope(ctx, db, "keycloak:s", "TENANT", []string{"no-such"}); !IsBusiness(err) {
+	if err := setScope("keycloak:s", "TENANT", []string{"no-such"}); !IsBusiness(err) {
 		t.Fatalf("未知租户应业务拒绝: %v", err)
 	}
-	if err := SetAdminPrincipalScope(ctx, db, "keycloak:none", "TENANT", nil); !errors.Is(err, ErrNotFound) {
+	if err := setScope("keycloak:none", "TENANT", nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("未知主体应 ErrNotFound: %v", err)
 	}
 }
@@ -196,10 +201,15 @@ func TestListAdminPrincipals_回显范围与绑定(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := SetAdminPrincipalScope(ctx, db, "keycloak:a", "GLOBAL", nil); err != nil {
+	// 直调底层补丁入口(生产零调用的 SetAdminPrincipalScope 包装已删,覆盖等价)
+	setScope := func(subject, scope string, ids []string) error {
+		return PatchAdminPrincipalFields(ctx, db, subject,
+			AdminPrincipalPatch{Scope: &scope, TenantIDs: &ids})
+	}
+	if err := setScope("keycloak:a", "GLOBAL", nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := SetAdminPrincipalScope(ctx, db, "keycloak:b", "TENANT", []string{defaultTenant, t2}); err != nil {
+	if err := setScope("keycloak:b", "TENANT", []string{defaultTenant, t2}); err != nil {
 		t.Fatal(err)
 	}
 

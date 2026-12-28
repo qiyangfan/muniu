@@ -11,6 +11,8 @@ import (
 	"context"
 	"net/http"
 	"time"
+
+	"github.com/solvela/muniu/internal/obskit"
 )
 
 type mimoQuerier struct {
@@ -45,20 +47,20 @@ func mimoResetAt(value string) time.Time {
 // Query 逐 key 查询 Token Plan 余量;周期结束字段可解析时随套餐额度一并归一。
 func (q *mimoQuerier) Query(ctx context.Context, key string) ([]Window, error) {
 	var body mimoResp
-	if err := fetchJSON(ctx, q.client, q.endpoint, key, "bearer", &body); err != nil {
+	if err := obskit.FetchJSON(ctx, q.client, q.endpoint, key, "bearer", "quota", &body); err != nil {
 		return nil, err
 	}
 	if body.Object != "token_plan" || body.PlanCode == "" {
-		return nil, qerr(ClassParse, "quota: mimo 响应非 token_plan 形态(object=%q plan_code=%q)",
+		return nil, obskit.NewError(obskit.ClassParse, "quota: mimo 响应非 token_plan 形态(object=%q plan_code=%q)",
 			body.Object, body.PlanCode)
 	}
 	total := body.Quota.TotalCredits
 	if total <= 0 {
-		return nil, qerr(ClassParse, "quota: mimo total_credits 非正(%d),不臆测剩余度", total)
+		return nil, obskit.NewError(obskit.ClassParse, "quota: mimo total_credits 非正(%d),不臆测剩余度", total)
 	}
 	rem := float64(body.Quota.RemainingCredits) / float64(total) * 100
 	if rem < 0 || rem > 100 {
-		return nil, qerr(ClassParse, "quota: mimo 剩余度越界(%d/%d)", body.Quota.RemainingCredits, total)
+		return nil, obskit.NewError(obskit.ClassParse, "quota: mimo 剩余度越界(%d/%d)", body.Quota.RemainingCredits, total)
 	}
 	return []Window{{Kind: "plan", RemainingPercent: rem, ResetAt: mimoResetAt(body.Period.EndAt)}}, nil
 }

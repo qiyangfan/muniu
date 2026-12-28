@@ -364,7 +364,9 @@ func listKeys(d Deps) http.HandlerFunc {
 // managedCreateKeyTenant managed 签发前的目录闸：快照就绪且租户 active，否则已写信封。
 func managedCreateKeyTenant(d Deps, w http.ResponseWriter, r *http.Request, tenantName string) bool {
 	// 目录权威在控制面：从未获得有效快照/last-known 时禁止签发，避免绑定本地种子租户。
-	if d.Runtime == nil || !d.Runtime.SnapshotStatus().Ready {
+	// 仅依赖快照视图能力,经子接口 narrowing 声明消费面(d.Runtime 未装配时为 nil 接口)
+	var view SnapshotViewProvider = d.Runtime
+	if view == nil || !view.SnapshotStatus().Ready {
 		writeAdminError(w, r, 503, protocol.TypeUnavailable, "tenant_directory_unavailable",
 			"控制面租户目录尚未就绪,暂不可签发 key")
 		return false
@@ -375,7 +377,7 @@ func managedCreateKeyTenant(d Deps, w http.ResponseWriter, r *http.Request, tena
 // managedTenantActive managed 下 key 绑定租户必须命中快照目录且为 active。
 func managedTenantActive(d Deps, w http.ResponseWriter, r *http.Request, tenantName string) bool {
 	status, err := store.TenantStatusByName(r.Context(), d.DB, tenantName)
-	if err != nil || status != "active" {
+	if err != nil || status != store.StatusActive {
 		writeAdminError(w, r, 400, protocol.TypeBadRequest, "tenant_unavailable",
 			"租户不在控制面租户目录或已禁用")
 		return false

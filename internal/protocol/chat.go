@@ -1,5 +1,5 @@
-// Package protocol 定义入站与出站共享的 DTO：Chat 请求/响应、SSE chunk、usage 与错误信封。
-// 本包只依赖标准库，不 import 任何内部包。解析只取网关行为所需字段，其余经
+// Package protocol:入站与出站共享的 DTO 单源 + 入站边缘翻译(chat/responses/messages/gemini)
+// 与错误信封写出。本包只依赖标准库，不 import 任何内部包。解析只取网关行为所需字段，其余经
 // json.RawMessage 原样持有，适配层改写始终基于完整原始字节，避免字段丢失。
 package protocol
 

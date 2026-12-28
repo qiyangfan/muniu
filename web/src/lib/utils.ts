@@ -16,15 +16,19 @@ export function fmtCredits(n: number): string {
   return String(n);
 }
 
+/** Date → datetime-local 输入值(本地时区,分钟精度);本地时间与后端时刻的拼接唯一出处。 */
+export function dateToLocalInput(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 /**
- * RFC3339 UTC 时刻转 datetime-local 输入值（本地时区，分钟精度），空串原样返回。
+ * RFC3339 UTC 时刻转 datetime-local 输入值(本地时区,分钟精度),空串原样返回。
  * 用于把后端过期时刻回填进 datetime-local 选择器。
  */
 export function rfc3339ToLocal(v: string): string {
   if (!v) return "";
-  const d = new Date(v);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return dateToLocalInput(new Date(v));
 }
 
 /**

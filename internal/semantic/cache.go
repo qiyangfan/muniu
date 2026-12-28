@@ -202,6 +202,11 @@ func (c *Cache) StoreNative(ctx context.Context, tenantID, fingerprint, modelAli
 }
 
 // put 落库、索引、LRU；容量满时淘汰最久未使用。
+// 锁范围:仅索引/LRU 写入与容量淘汰持 c.mu;DB 回读(取行 id 供索引)在锁外——
+// Lookup 命中路径的 LRU 提升也要拿 c.mu,任何 DB IO 进临界区都会把磁盘延迟拖进
+// 全部命中与写入路径。回读锁外不引入索引漂移:upsert 冲突路径不换行 id,并发覆盖
+// 写下各回读 id 单值;回读失败时旧索引条目保留(其 id 仍指向在库行),与旧实现
+// 「先删旧条目再回读、失败即丢索引」相比不丢召回。
 func (c *Cache) put(ctx context.Context, tenantID, fingerprint, modelAlias string, vec []float32,
 	response, native []byte, proto, form string) error {
 	if len(vec) != c.opts.Dim {
@@ -211,15 +216,6 @@ func (c *Cache) put(ctx context.Context, tenantID, fingerprint, modelAlias strin
 		response, native, proto, form, c.opts.TTL); err != nil {
 		return err
 	}
-	// 覆盖写：先移除旧条目再写入。
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	key := fingerprint + "\x00" + tenantID
-	if e, ok := c.lruKeys[key]; ok {
-		old := c.lru.Remove(e).(*lruxEntry)
-		c.ix.Remove(old.id)
-		delete(c.lruKeys, key)
-	}
 	row, err := store.GetCacheByFingerprint(ctx, c.db, tenantID, fingerprint, time.Now())
 	if err != nil {
 		return fmt.Errorf("semantic: 回读缓存行失败: %w", err)
@@ -228,8 +224,17 @@ func (c *Cache) put(ctx context.Context, tenantID, fingerprint, modelAlias strin
 		// DB 已写而回读缺失，理论上仅并发写覆盖可致；索引不加该行，显式报错。
 		return fmt.Errorf("semantic: 回读缓存行缺失(tenant=%s fingerprint=%s)", tenantID, fingerprint)
 	}
+	// 覆盖写：移除旧条目与新条目插入同临界区原子完成,Lookup 不观察「无主指纹」窗口。
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := fingerprint + "\x00" + tenantID
+	if e, ok := c.lruKeys[key]; ok {
+		old := c.lru.Remove(e).(*lruxEntry)
+		c.ix.Remove(old.id)
+		delete(c.lruKeys, key)
+	}
 	c.ixAdd(row.ID, tenantID, fingerprint, vec)
-	// 容量淘汰。
+	// 容量淘汰(同临界区:lru.Len() 判定必须串行; victims 的 DB 删除在此同步执行)。
 	for c.lru.Len() > c.opts.Capacity {
 		back := c.lru.Back()
 		if back == nil {

@@ -72,9 +72,13 @@ func (g *Gemini) buildRequest(in *protocol.ChatRequest) ([]byte, error) {
 	}
 
 	out := &geminiWire{}
-	// top_p 在 ChatRequest 无类型化字段，从 Raw 层读取；anthropic 桥接同款处理
+	// top_p/top_k/tool_choice 在 ChatRequest 无类型化字段，从 Raw 层读取；anthropic 桥接同款处理。
+	// Raw 由 ParseChatRequest 保证为合法 JSON 对象，此处报错仅作防御——吞错会让采样参数与
+	// tool_choice 静默丢失且无痕迹，与 bridge/anthropic.go 同纪律。
 	var fields map[string]json.RawMessage
-	_ = json.Unmarshal(in.Raw, &fields)
+	if err := json.Unmarshal(in.Raw, &fields); err != nil {
+		return nil, fmt.Errorf("canonical 消息解析失败: %w", err)
+	}
 	// tool_call_id 到 name 的回查表，依赖 assistant.tool_calls 先于 role=tool 到达
 	callName := map[string]string{}
 
@@ -264,28 +268,10 @@ func gencNotNil(m *map[string]any) map[string]any {
 }
 
 // toolChoiceOf 将 chat tool_choice 映射为 functionCallingConfig：
-// auto→AUTO，required→ANY，具名→ANY 加 allowedFunctionNames，none→NONE。
+// auto→AUTO，required→ANY，具名→ANY 加 allowedFunctionNames，none→NONE；
+// 双向映射单源 protocol.GeminiToolChoiceFromChat(wiremap.go),nil 即无对应语义静默丢弃。
 func (g *Gemini) toolChoiceOf(raw json.RawMessage) map[string]any {
-	var tc any
-	if json.Unmarshal(raw, &tc) != nil {
-		return nil
-	}
-	switch v := tc.(type) {
-	case string:
-		switch v {
-		case "auto":
-			return map[string]any{"mode": "AUTO"}
-		case "required":
-			return map[string]any{"mode": "ANY"}
-		case "none":
-			return map[string]any{"mode": "NONE"}
-		}
-	case map[string]any:
-		if name, ok := v["function"].(map[string]any)["name"].(string); ok && name != "" {
-			return map[string]any{"mode": "ANY", "allowedFunctionNames": []string{name}}
-		}
-	}
-	return nil
+	return protocol.GeminiToolChoiceFromChat(raw)
 }
 
 // userPart 是 user 消息 content 数组的元素形态。
@@ -401,6 +387,10 @@ func toolContentJSON(raw json.RawMessage) string {
 }
 
 // plainText 抽取消息 content 的文本：字符串原样返回，结构体取 text 部件拼接。
+// 与 bridge/anthropic.go contentText 的语义微差(各自语义依据见其调用方,保留两份不合并):
+// 此处不挑 type 且形态不明时静默返回空串——gemini 桥接对 system/assistant content 的
+// 容错边界更宽(未知部件按无文本处理,交由部件级翻译逐格报错);
+// anthropic 侧只取 type=="text" 且形态不明时报错(调用方靠报错定位消息配对问题)。
 func plainText(raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return ""
@@ -611,9 +601,9 @@ func (a *geminiFrameAgg) toolCallDelta(fc *geminiStreamPartFunctionCall) string 
 	}
 	a.frameCalls++
 	// id 整体经 JSON 编码：名字含引号或反斜杠时裸拼接会产出非法 JSON 帧
-	return `{"index":` + itoa64(int64(idx)) + `,"id":` + mustJSONStrGemini(id) +
-		`,"type":"function","function":{"name":` + mustJSONStrGemini(fc.Name) +
-		`,"arguments":` + mustJSONStrGemini(args) + `}}`
+	return `{"index":` + itoa64(int64(idx)) + `,"id":` + MustJSON(id) +
+		`,"type":"function","function":{"name":` + MustJSON(fc.Name) +
+		`,"arguments":` + MustJSON(args) + `}}`
 }
 
 // payload 组装本帧 chunk；无内容也无 finish 时返回 nil，交由调用方判定 usage 帧。
@@ -623,14 +613,14 @@ func (a *geminiFrameAgg) payload() []byte {
 			return nil
 		}
 		return []byte(`{"choices":[{"index":0,"delta":{},"finish_reason":` +
-			mustJSONStrGemini(geminiFinishToChat(a.finish)) + `}]` + a.usagePart + `}`)
+			MustJSON(geminiFinishToChat(a.finish)) + `}]` + a.usagePart + `}`)
 	}
 	var fields []string
 	if a.reasoning.Len() > 0 {
-		fields = append(fields, `"reasoning_content":`+mustJSONStrGemini(a.reasoning.String()))
+		fields = append(fields, `"reasoning_content":`+MustJSON(a.reasoning.String()))
 	}
 	if a.content.Len() > 0 {
-		fields = append(fields, `"content":`+mustJSONStrGemini(a.content.String()))
+		fields = append(fields, `"content":`+MustJSON(a.content.String()))
 	}
 	if len(a.toolDeltas) > 0 {
 		fields = append(fields, `"tool_calls":[`+strings.Join(a.toolDeltas, ",")+`]`)
@@ -639,7 +629,7 @@ func (a *geminiFrameAgg) payload() []byte {
 		return []byte(`{"choices":[{"index":0,"delta":{` + strings.Join(fields, ",") + `}}]}`)
 	}
 	return []byte(`{"choices":[{"index":0,"delta":{` + strings.Join(fields, ",") +
-		`},"finish_reason":` + mustJSONStrGemini(geminiFinishToChat(a.finish)) + `}]` + a.usagePart + `}`)
+		`},"finish_reason":` + MustJSON(geminiFinishToChat(a.finish)) + `}]` + a.usagePart + `}`)
 }
 
 // geminiUsageFragment usageMetadata → 统一形态键名的 usage 片段，前缀逗号以便直接拼接；
@@ -658,16 +648,10 @@ func geminiUsageFragment(m **geminiUsageMetadata) string {
 // finishToChat 将 Gemini finishReason 映射为 chat finish_reason；未知值兜底 stop。
 func (g *Gemini) finishToChat(f string) string { return geminiFinishToChat(f) }
 
-// geminiFinishToChat 包级映射，供帧聚合与适配器方法共用。
+// geminiFinishToChat 包级映射，供帧聚合与适配器方法共用；双向单源
+// protocol.GeminiFinishReasonToChat(wiremap.go),RECITATION 等子类型归并说明见该表注释。
 func geminiFinishToChat(f string) string {
-	switch f {
-	case "MAX_TOKENS":
-		return "length"
-	case "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII":
-		return "content_filter"
-	default: // STOP 及未知新值，含工具调用收束
-		return "stop"
-	}
+	return protocol.GeminiFinishReasonToChat(f)
 }
 
 // geminiResponse 是 GenerateContentResponse 的解析形态，流式与非流式共用。
@@ -685,15 +669,6 @@ type geminiResponse struct {
 	ModelVersion  string               `json:"modelVersion"`
 }
 
-// chatToolCall/newChatToolCall 已下沉 protocol.ChatToolCall/NewChatToolCall(dto.go);
-// 本包保留别名以缩小改动面。
-type chatToolCall = protocol.ChatToolCall
-
-// newChatToolCall 构造 type=function 的完整工具调用对象。
-func newChatToolCall(index int, id, name, arguments string) chatToolCall {
-	return protocol.NewChatToolCall(index, id, name, arguments)
-}
-
 // geminiResponsePart 是响应 candidates[].content.parts[] 的元素形态。
 type geminiResponsePart struct {
 	Text         string                          `json:"text"`
@@ -708,7 +683,7 @@ type geminiResponsePartFunctionCall struct {
 
 // newGeminiToolCall functionCall → chat tool_calls 元素；同名并行调用按序编号，
 // arguments 空或 null 归为 {}。
-func newGeminiToolCall(index int, fc *geminiResponsePartFunctionCall, callSeq map[string]int) chatToolCall {
+func newGeminiToolCall(index int, fc *geminiResponsePartFunctionCall, callSeq map[string]int) protocol.ChatToolCall {
 	args := string(fc.Args)
 	if args == "" || args == "null" {
 		args = "{}"
@@ -718,7 +693,7 @@ func newGeminiToolCall(index int, fc *geminiResponsePartFunctionCall, callSeq ma
 	if n := callSeq[fc.Name]; n > 1 {
 		id = fmt.Sprintf("%s_%d", id, n)
 	}
-	return newChatToolCall(index, id, fc.Name, args)
+	return protocol.NewChatToolCall(index, id, fc.Name, args)
 }
 
 // RewriteResponse 将非流式 GenerateContentResponse 转为 OpenAI ChatResponse。
@@ -733,7 +708,7 @@ func (g *Gemini) RewriteResponse(body []byte) ([]byte, json.RawMessage, error) {
 	}
 	content := ""
 	var reasoning strings.Builder
-	var calls []chatToolCall
+	var calls []protocol.ChatToolCall
 	callSeq := map[string]int{} // 同名并行调用 id 去重，与流式测序和入站翻译同规
 	finish := ""
 	for i, c := range resp.Candidates {
@@ -767,7 +742,7 @@ func (g *Gemini) RewriteResponse(body []byte) ([]byte, json.RawMessage, error) {
 // collectParts 累积候选部件：thought → reasoning，text → content，functionCall → tool_calls。
 func (g *Gemini) collectParts(
 	parts []geminiResponsePart, content *string, reasoning *strings.Builder,
-	calls *[]chatToolCall, callSeq map[string]int,
+	calls *[]protocol.ChatToolCall, callSeq map[string]int,
 ) {
 	for _, p := range parts {
 		switch {
@@ -837,12 +812,3 @@ func (g *Gemini) StreamCloseIsDone() bool { return true }
 
 // itoa64 极小整数转字符串，供 usage chunk 内联构造使用。
 func itoa64(n int64) string { return strconv.FormatInt(n, 10) }
-
-// mustJSONStrGemini 极小封装，与 bridge 包同款，包内独立持有。
-func mustJSONStrGemini(s string) string {
-	b, err := json.Marshal(s)
-	if err != nil {
-		return `""`
-	}
-	return string(b)
-}

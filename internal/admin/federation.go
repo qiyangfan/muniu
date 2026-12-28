@@ -274,7 +274,7 @@ func auditOIDCLogin(d Deps, r *http.Request, subject, outcome, reason string) {
 	a := store.AdminAudit{
 		ID:        uuid.NewV7().String(),
 		RequestID: logging.RequestIDFrom(r.Context()),
-		ActorKind: "login",
+		ActorKind: ActorKindLogin,
 		ActorName: name,
 		Action:    "auth.oidc.login",
 		TargetID:  subject,

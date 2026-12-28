@@ -2,14 +2,11 @@
 package proxy
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
-	"sync/atomic"
-	"time"
 
 	"github.com/solvela/muniu/internal/adapter"
 	"github.com/solvela/muniu/internal/config"
@@ -66,23 +63,20 @@ func (p *Proxy) handleMultimodalEmbeddings(w http.ResponseWriter, r *http.Reques
 	p.runMultimodalCandidates(tw, r, topo, req, fcs)
 }
 
-// multimodalPluginHook 插件改写钩子：重解析、重路由与最终别名白名单复核。
+// multimodalPluginHook 插件改写钩子：重解析、重路由与最终别名白名单复核,与 chat 同走公共链。
 func (p *Proxy) multimodalPluginHook(tw *trackWriter, r *http.Request, topo *topologySnapshot, body []byte,
 	req *protocol.MultimodalEmbeddingRequest,
 	cands []config.Candidate) (*protocol.MultimodalEmbeddingRequest, []config.Candidate, bool) {
-	var nreq *protocol.MultimodalEmbeddingRequest
-	failed := p.rewriteModelHook(tw, r, topo, body, "插件改写后的请求体不是合法原生请求",
-		func(body []byte) (string, error) {
-			parsed, err := protocol.ParseMultimodalEmbeddingRequest(body)
+	failed := parsedModelHook(p, tw, r, topo, body, "插件改写后的请求体不是合法原生请求",
+		func(b []byte) (*protocol.MultimodalEmbeddingRequest, string, error) {
+			parsed, err := protocol.ParseMultimodalEmbeddingRequest(b)
 			if err != nil {
-				return "", err
+				return nil, "", err
 			}
-			nreq = parsed
-			return parsed.Model, nil
+			return parsed, parsed.Model, nil
 		},
-		func(model string) bool {
+		func(nreq *protocol.MultimodalEmbeddingRequest, model string) {
 			req, cands = nreq, topo.routes[model]
-			return true
 		})
 	return req, cands, failed
 }
@@ -133,7 +127,7 @@ func (p *Proxy) runMultimodalCandidates(tw *trackWriter, r *http.Request, topo *
 // 否则按错误分级回写。
 func (p *Proxy) returnMultimodalEnvelope(tw *trackWriter, r *http.Request, class failover.ErrorClass, m *meterState) {
 	if m.upstreamStatus != 0 {
-		writeUpstreamResponse(tw, m.upstreamStatus, m.upstreamHeaders, m.upstreamBody)
+		writeUpstreamResponse(tw, m.upstreamStatus, m.upstreamHeaders, "", m.upstreamBody)
 		return
 	}
 	p.writeError(tw, r, classToType(class), string(class), m.upstreamMsg)
@@ -157,53 +151,44 @@ func (p *Proxy) attemptMultimodalEmbeddings(
 		p.writeError(w, r, protocol.TypeBadRequest, "bad_request", "出站请求构造失败")
 		return true, failover.ClassBadRequest
 	}
-	opCtx, opCancel := context.WithCancel(r.Context())
-	defer opCancel()
-	var firstTokFired atomic.Bool
-	firstTok := time.AfterFunc(p.firstTokenTimeout(m), func() {
-		firstTokFired.Store(true)
-		opCancel()
-	})
-	defer firstTok.Stop()
-	upReq, err := p.outboundRequest(r, opCtx, out)
-	if err != nil {
-		p.writeError(w, r, protocol.TypeInternal, "internal", "出站请求构造失败")
-		return true, failover.ClassUnknown
-	}
-	upReq.Header.Set("Accept-Encoding", nativeAcceptEncoding(r))
 	// 原生响应必须保留上游重定向；共享 HTTP client 默认会把 301/302 等改为后续响应。
 	client := *upstream
 	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := client.Do(upReq)
-	if err != nil {
-		return p.classifyTransportErr(w, r, err, &firstTokFired, m)
+	// Accept-Encoding 保留客户端协商结果,经 decorate 钩子在出站前注入。
+	iss := p.issueUpstream(w, r, &client, out, m, func(upReq *http.Request) {
+		upReq.Header.Set("Accept-Encoding", nativeAcceptEncoding(r))
+	}, func() (bool, failover.ErrorClass) {
+		p.writeError(w, r, protocol.TypeInternal, "internal", "出站请求构造失败")
+		return true, failover.ClassUnknown
+	})
+	// resp 为 nil 即出站阶段已终结:handled=true(已写信封/断连静默)或 false(dial 失败/首 token
+	// 超时,候选循环换道),原样上抛,与旧内联早退逐点一致。
+	if iss.resp == nil {
+		return iss.handled, iss.class
 	}
-	defer func() { _ = resp.Body.Close() }()
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxNonStreamBody+1))
-	if err != nil || len(respBody) > maxNonStreamBody {
-		return p.multimodalReadErr(r, m, err)
+	defer iss.cancel()
+	defer func() { _ = iss.resp.Body.Close() }()
+	resp := iss.resp
+	respBody, rerr, truncated := readBodyCapped(resp.Body, maxNonStreamBody)
+	if rerr != nil || truncated {
+		return p.multimodalReadErr(r, m, rerr)
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return p.multimodalNon2xx(r, ad, m, resp, respBody)
 	}
-	usage, hasUsage := multimodalUsage(respBody)
-	if hasUsage {
-		m.usageFrames = append(m.usageFrames, usage)
-	} else {
-		m.est = true
-	}
+	usage, _ := multimodalUsage(respBody)
+	m.absorbUsage(usage) // 无效/缺失帧置估算位
 	m.outBody = respBody
-	writeUpstreamResponse(w, resp.StatusCode, resp.Header, respBody)
+	writeUpstreamResponse(w, resp.StatusCode, resp.Header, "", respBody)
 	return true, ""
 }
 
-// multimodalUsage 提取原生响应 usage；缺失或为 null 时要求按估算计量。
+// multimodalUsage 提取原生响应 usage；缺失或为 null 时返回 nil,由 absorbUsage 置估算位。
 func multimodalUsage(body []byte) (json.RawMessage, bool) {
 	var response struct {
 		Usage json.RawMessage `json:"usage"`
 	}
-	if err := json.Unmarshal(body, &response); err != nil || len(response.Usage) == 0 ||
-		string(response.Usage) == "null" {
+	if err := json.Unmarshal(body, &response); err != nil || !validUsageRaw(response.Usage) {
 		return nil, false
 	}
 	return response.Usage, true
@@ -224,43 +209,16 @@ func (p *Proxy) multimodalReadErr(r *http.Request, m *meterState, err error) (bo
 		err = fmt.Errorf("响应体超过 %d 字节上限", maxNonStreamBody)
 	}
 	if r.Context().Err() != nil {
-		m.status = "client_cancel"
+		m.status = statusClientCancel
 		return true, failover.ClassContextCanceled
 	}
-	m.status, m.class = "error", failover.ClassMidStreamFail
+	m.status, m.class = statusError, failover.ClassMidStreamFail
 	p.logger.Warn("原生多模态向量响应读取失败", "request_id", loggingRequestID(r.Context()), "error_detail", err.Error())
 	return false, failover.ClassMidStreamFail
 }
 
-// multimodalNon2xx 原生多模态向量非 2xx：暂存原样信封，交候选循环透传或归类。
+// multimodalNon2xx 原生多模态向量非 2xx：暂存原样信封(全头档),交候选循环透传或归类。
 func (p *Proxy) multimodalNon2xx(r *http.Request, ad adapter.Adapter,
 	m *meterState, resp *http.Response, respBody []byte) (bool, failover.ErrorClass) {
-	return true, p.absorbNon2xx(r, ad, m, resp, respBody, true, true)
-}
-
-func writeUpstreamResponse(w http.ResponseWriter, status int, headers http.Header, body []byte) {
-	copyEndToEndHeaders(w.Header(), headers)
-	w.WriteHeader(status)
-	_, _ = w.Write(body)
-}
-
-func copyEndToEndHeaders(dst, src http.Header) {
-	hopByHop := map[string]bool{
-		"Connection": true, "Keep-Alive": true, "Proxy-Authenticate": true,
-		"Proxy-Authorization": true, "Proxy-Connection": true, "Te": true,
-		"Trailer": true, "Transfer-Encoding": true, "Upgrade": true,
-	}
-	for _, value := range src.Values("Connection") {
-		for _, token := range strings.Split(value, ",") {
-			hopByHop[http.CanonicalHeaderKey(strings.TrimSpace(token))] = true
-		}
-	}
-	for name, values := range src {
-		if hopByHop[http.CanonicalHeaderKey(name)] {
-			continue
-		}
-		for _, value := range values {
-			dst.Add(name, value)
-		}
-	}
+	return true, p.absorbNon2xx(r, ad, m, resp, respBody, stashFullHeaders)
 }

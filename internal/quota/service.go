@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/solvela/muniu/internal/obskit"
 	"github.com/solvela/muniu/internal/store"
 )
 
@@ -189,11 +190,11 @@ func (s *Service) EvalChannel(ctx context.Context, provider string) {
 			return // 拓扑/凭据已热替换,旧 binding 结果与失败状态都不落库
 		}
 		if err != nil {
-			s.recordFailure(provider, k.ID, err, now)
+			s.recordFailure(provider, k.ID, err)
 			continue
 		}
 		if len(windows) == 0 {
-			s.recordFailure(provider, k.ID, qerr(ClassParse, "额度查询返回空窗口集"), now)
+			s.recordFailure(provider, k.ID, obskit.NewError(obskit.ClassParse, "额度查询返回空窗口集"))
 			continue
 		}
 		s.recordSuccess(provider, k.ID)
@@ -230,11 +231,11 @@ func (s *Service) evalAccount(ctx context.Context, qctx context.Context,
 		return
 	}
 	if err != nil {
-		s.recordFailure(provider, store.AccountQuotaMemberID, err, now)
+		s.recordFailure(provider, store.AccountQuotaMemberID, err)
 		return
 	}
 	if len(windows) == 0 {
-		s.recordFailure(provider, store.AccountQuotaMemberID, qerr(ClassParse, "额度查询返回空窗口集"), now)
+		s.recordFailure(provider, store.AccountQuotaMemberID, obskit.NewError(obskit.ClassParse, "额度查询返回空窗口集"))
 		return
 	}
 	s.recordSuccess(provider, store.AccountQuotaMemberID)
@@ -276,16 +277,17 @@ func storeRows(memberID, sourceKind string, windows []Window, now time.Time, sou
 }
 
 // recordFailure 失败留痕:连续计数按 provider/member 递增 + 结构化日志;零池副作用。
-func (s *Service) recordFailure(provider, memberID string, err error, _ time.Time) {
+// err 的归类经 *obskit.Error 信封(取数/签名包装点已定类),无信封兜底 upstream。
+func (s *Service) recordFailure(provider, memberID string, err error) {
 	key := failureKey(provider, memberID)
 	s.failMu.Lock()
 	s.failCounts[key]++
 	count := s.failCounts[key]
 	s.failMu.Unlock()
-	class := ClassUpstream
-	var qe *QueryError
-	if errors.As(err, &qe) {
-		class = qe.Class
+	class := obskit.ClassUpstream
+	var oe *obskit.Error
+	if errors.As(err, &oe) {
+		class = oe.Class
 	}
 	s.log.Warn("额度源查询失败(留痕,不冷却)",
 		"provider", provider, "member_id", memberID,

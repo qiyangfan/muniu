@@ -165,7 +165,7 @@ func TestImages_响应读取期间取消不换道(t *testing.T) {
 	defer cancel()
 	r := httptest.NewRequestWithContext(context.Background(), "POST", "/v1/images/generations", nil).WithContext(ctx)
 	tw := &trackWriter{ResponseWriter: httptest.NewRecorder()}
-	m := &meterState{start: time.Now(), status: "ok"}
+	m := &meterState{start: time.Now(), status: statusOK}
 	result := make(chan failover.ErrorClass, 1)
 	go func() {
 		_, class := p.attemptImages(tw, r, p.topo.Load(), ad, failover.Candidate{Provider: "a", Model: "paint"}, &keypool.Key{Value: "x"}, &protocol.ImageRequest{Model: "paint", Prompt: "x", N: 1, Raw: []byte(`{"model":"paint","prompt":"x"}`)}, m)
@@ -173,7 +173,7 @@ func TestImages_响应读取期间取消不换道(t *testing.T) {
 	}()
 	<-started
 	cancel()
-	if class := <-result; class != failover.ClassContextCanceled || m.status != "client_cancel" {
+	if class := <-result; class != failover.ClassContextCanceled || m.status != statusClientCancel {
 		t.Fatalf("取消误分类: %s %s", class, m.status)
 	}
 	if tw.committed {

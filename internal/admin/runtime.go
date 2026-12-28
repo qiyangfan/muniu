@@ -14,20 +14,42 @@ import (
 	"github.com/solvela/muniu/internal/version"
 )
 
-// RuntimeProvider 控制面消费侧聚合接口，由 control.Runtime 实现。
-type RuntimeProvider interface {
+// SnapshotViewProvider 快照/注册视图消费能力(仅读侧投影)。
+type SnapshotViewProvider interface {
 	SnapshotStatus() control.SnapshotStatus
 	RegistrationStatus() control.RegistrationStatus
+	LastSnapshot() *control.SnapshotEnvelope
+}
+
+// CommandProvider 命令台账与本地执行能力。
+type CommandProvider interface {
 	CommandStats(ctx context.Context) (map[string]int64, error)
 	Commands(ctx context.Context, limit int) ([]control.CommandView, error)
 	ExecuteLocal(ctx context.Context, actor, reason, action string, params []byte) (control.CommandView, error)
-	LastSnapshot() *control.SnapshotEnvelope
+}
+
+// InstanceMetaProvider 实例元数据能力(状态页标识)。
+type InstanceMetaProvider interface {
 	InstanceID() string
 	ServiceID() string
 	StartedAt() time.Time
 }
 
-var _ RuntimeProvider = (*control.Runtime)(nil)
+// RuntimeProvider 控制面消费侧聚合接口 = 三子接口嵌入;由 control.Runtime 全量实现。
+// 仅作 Deps 装配注入形态:消费方(处理器/辅助函数)签名一律引用所需子接口,
+// runtimeStatus 是唯一天然需要全量的聚合端点。
+type RuntimeProvider interface {
+	SnapshotViewProvider
+	CommandProvider
+	InstanceMetaProvider
+}
+
+var (
+	_ RuntimeProvider      = (*control.Runtime)(nil)
+	_ SnapshotViewProvider = (*control.Runtime)(nil)
+	_ CommandProvider      = (*control.Runtime)(nil)
+	_ InstanceMetaProvider = (*control.Runtime)(nil)
+)
 
 // runtimeStatus GET /admin/v1/runtime/status。
 func runtimeStatus(d Deps) http.HandlerFunc {
@@ -43,20 +65,24 @@ func runtimeStatus(d Deps) http.HandlerFunc {
 			"observed_at":         time.Now().UTC(),
 		}
 		if d.Runtime != nil {
-			out["instance_id"] = d.Runtime.InstanceID()
-			out["started_at"] = d.Runtime.StartedAt().UTC()
-			out["snapshot"] = d.Runtime.SnapshotStatus()
-			out["registration"] = d.Runtime.RegistrationStatus()
-			stats, err := d.Runtime.CommandStats(r.Context())
+			// 聚合端点跨三个子接口消费,经子接口 narrowing 逐能力取用
+			var meta InstanceMetaProvider = d.Runtime
+			var view SnapshotViewProvider = d.Runtime
+			var cmd CommandProvider = d.Runtime
+			out["instance_id"] = meta.InstanceID()
+			out["started_at"] = meta.StartedAt().UTC()
+			out["snapshot"] = view.SnapshotStatus()
+			out["registration"] = view.RegistrationStatus()
+			stats, err := cmd.CommandStats(r.Context())
 			if err != nil {
-				stats = emptyCommandStats()
+				stats = control.ZeroCommandStats()
 			}
 			out["commands"] = stats
 		} else {
 			out["instance_id"] = ""
 			out["snapshot"] = control.SnapshotStatus{}
-			out["registration"] = control.RegistrationStatus{State: "disabled"}
-			out["commands"] = emptyCommandStats()
+			out["registration"] = control.RegistrationStatus{State: control.RegStateDisabled}
+			out["commands"] = control.ZeroCommandStats()
 		}
 		writeJSON(w, 200, out)
 	}
@@ -70,9 +96,10 @@ func runtimeSharedControl(d Deps) http.HandlerFunc {
 			writeJSON(w, 200, out)
 			return
 		}
-		st := d.Runtime.SnapshotStatus()
+		var view SnapshotViewProvider = d.Runtime // 只读投影仅依赖快照视图能力
+		st := view.SnapshotStatus()
 		out["snapshot"] = st
-		last := d.Runtime.LastSnapshot()
+		last := view.LastSnapshot()
 		if last == nil {
 			out["shared"] = map[string]any{"available": false}
 			writeJSON(w, 200, out)
@@ -109,31 +136,23 @@ func sharedProjection(env *control.SnapshotEnvelope) map[string]any {
 	}
 }
 
-// emptyCommandStats 查询失败或运行时禁用时的零值命令统计，键集与 CommandStats 成功路径一致。
-func emptyCommandStats() map[string]int64 {
-	return map[string]int64{
-		control.CommandStatusPending: 0,
-		control.CommandStatusAcked:   0,
-		control.CommandStatusFailed:  0,
-	}
-}
-
 // runtimeCommands GET /admin/v1/runtime/commands。
 func runtimeCommands(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if d.Runtime == nil {
 			writeJSON(w, 200, map[string]any{"enabled": false, "commands": []any{},
-				"stats": emptyCommandStats()})
+				"stats": control.ZeroCommandStats()})
 			return
 		}
-		cmds, err := d.Runtime.Commands(r.Context(), 50)
+		var cmd CommandProvider = d.Runtime // 台账端点仅依赖命令能力
+		cmds, err := cmd.Commands(r.Context(), 50)
 		if err != nil {
 			respondErr(d, w, r, err, "commands_list_failed")
 			return
 		}
-		stats, err := d.Runtime.CommandStats(r.Context())
+		stats, err := cmd.CommandStats(r.Context())
 		if err != nil {
-			stats = emptyCommandStats()
+			stats = control.ZeroCommandStats()
 		}
 		writeJSON(w, 200, map[string]any{"enabled": true, "commands": cmds, "stats": stats})
 	}
@@ -168,7 +187,8 @@ func runtimeCommandExecute(d Deps) http.HandlerFunc {
 		if name == "" {
 			name = "admin"
 		}
-		view, err := d.Runtime.ExecuteLocal(r.Context(), name, req.Reason, req.Action, params)
+		var cmd CommandProvider = d.Runtime // 本地执行仅依赖命令能力
+		view, err := cmd.ExecuteLocal(r.Context(), name, req.Reason, req.Action, params)
 		if err != nil {
 			writeAdminError(w, r, 400, protocol.TypeBadRequest, "command_failed", err.Error())
 			return

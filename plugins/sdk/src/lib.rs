@@ -96,6 +96,24 @@ pub enum Verdict {
     Reject(String),
 }
 
+/// 请求体 JSON 改写骨架:解析-改写-条件序列化的公共路径。
+///
+/// 解析失败或 `edit` 未改写(返回 false)时放行原请求;序列化失败(不应发生)同样放行。
+/// `edit` 以 `&mut serde_json::Value` 就地改写,返回是否发生改写。
+pub fn rewrite_json(body: &[u8], edit: impl FnOnce(&mut serde_json::Value) -> bool) -> Verdict {
+    // 宿主已校验请求体;解析失败时保留原请求。
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Verdict::Pass;
+    };
+    if !edit(&mut value) {
+        return Verdict::Pass;
+    }
+    match serde_json::to_vec(&value) {
+        Ok(out) => Verdict::Rewrite(out),
+        Err(_) => Verdict::Pass, // 序列化失败(不应发生):放行原请求
+    }
+}
+
 /// 在 crate 根声明插件入口，并生成 ABI v0 所需的导出。
 /// - `state`:init 成功产物类型,每次钩子以 `&state` 注入;
 /// - `init`:`fn(&Config) -> Result<S, String>`,Err 即拒载(plugin_start = 1);
@@ -219,5 +237,36 @@ mod tests {
         assert_eq!(Level::Info as i32, 1);
         assert_eq!(Level::Warn as i32, 2);
         assert_eq!(Level::Error as i32, 3);
+    }
+
+    #[test]
+    fn rewrite_json_解析失败放行() {
+        let v = rewrite_json(b"not-json", |_| true);
+        assert!(matches!(v, Verdict::Pass));
+    }
+
+    #[test]
+    fn rewrite_json_未改写放行原字节() {
+        let v = rewrite_json(br#"{"a":1}"#, |_| false);
+        assert!(matches!(v, Verdict::Pass));
+    }
+
+    #[test]
+    fn rewrite_json_改写输出新字节() {
+        let v = rewrite_json(br#"{"a":1}"#, |value| {
+            value["b"] = serde_json::json!(2);
+            true
+        });
+        let Verdict::Rewrite(out) = v else {
+            panic!("改写应返回 Rewrite");
+        };
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed, serde_json::json!({"a":1,"b":2}));
+    }
+
+    #[test]
+    fn rewrite_json_空体解析失败放行() {
+        let v = rewrite_json(b"", |_| true);
+        assert!(matches!(v, Verdict::Pass));
     }
 }

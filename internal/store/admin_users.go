@@ -177,12 +177,6 @@ type AdminPrincipalPatch struct {
 	TenantIDs *[]string
 }
 
-// SetAdminPrincipalScope 整包替换主体的范围与绑定。主体不存在返回 ErrNotFound。
-func SetAdminPrincipalScope(ctx context.Context, db *sql.DB, subject, scope string, tenantIDs []string) error {
-	return PatchAdminPrincipalFields(ctx, db, subject,
-		AdminPrincipalPatch{Scope: &scope, TenantIDs: &tenantIDs})
-}
-
 // PatchAdminPrincipalFields 单事务应用主体补丁:范围/绑定/停用一次落库,任一步校验失败整单回滚。
 // 事务以 BEGIN IMMEDIATE 先取写锁:deferred 事务里的「读当前值→合并→写回」在并发补丁间
 // 会双双成功却互相覆盖(一方意图静默丢失),控制面写路径不允许这种假成功。
@@ -268,9 +262,9 @@ func patchScopeAndBindings(ctx context.Context, db patchExecutor, subject, curSc
 
 // patchDisabled 写主体状态;停用即删该主体全部会话(调用方事务内)。
 func patchDisabled(ctx context.Context, db patchExecutor, subject string, disabled bool) error {
-	status := "active"
+	status := StatusActive
 	if disabled {
-		status = "disabled"
+		status = StatusDisabled
 	}
 	if _, err := db.ExecContext(ctx,
 		`UPDATE admin_principals SET status=? WHERE subject=?`, status, subject); err != nil {
@@ -296,6 +290,15 @@ const (
 	CommandStatusPending = "pending" // 已认领待执行(中断残留可恢复)
 	CommandStatusAcked   = "acked"   // 执行成功终态
 	CommandStatusFailed  = "failed"  // 执行失败终态
+)
+
+// 行状态词表(落库 status 列单源,principal 与 tenants 共用两态;api_keys 吊销为终态,
+// 可逆停用走 disabled_at 列不经此词表)。消费方(auth/admin/control)经包名引用,
+// 禁止散落字面量——与 scope/CommandStatus 同法。
+const (
+	StatusActive   = "active"
+	StatusDisabled = "disabled"
+	StatusRevoked  = "revoked"
 )
 
 // validateScope 范围写入的输入契约:值域、GLOBAL 不得带绑定、租户 id 非空。
@@ -389,7 +392,8 @@ func anyArgs(values []string) []any {
 // HasActiveAdminPrincipals 装配期判断是否因主体存在而挂载管理面。
 func HasActiveAdminPrincipals(ctx context.Context, db *sql.DB) (bool, error) {
 	var n int
-	err := db.QueryRowContext(ctx, `SELECT count(*) FROM admin_principals WHERE status='active'`).Scan(&n)
+	err := db.QueryRowContext(ctx,
+		`SELECT count(*) FROM admin_principals WHERE status=?`, StatusActive).Scan(&n)
 	return n > 0, err
 }
 
@@ -406,8 +410,8 @@ func CreateAdminSession(ctx context.Context, db *sql.DB, subject, hash, created,
 	}
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.ExecContext(ctx, `INSERT INTO admin_sessions(token_hash,subject,created_at,expires_at)
-		SELECT ?,subject,?,? FROM admin_principals WHERE subject=? AND status='active'`,
-		hash, created, expires, subject)
+		SELECT ?,subject,?,? FROM admin_principals WHERE subject=? AND status=?`,
+		hash, created, expires, subject, StatusActive)
 	if err != nil {
 		return err
 	}
@@ -431,7 +435,7 @@ func AdminSession(ctx context.Context, db *sql.DB, hash, now string) (AdminPrinc
 	var expires string
 	err := db.QueryRowContext(ctx, `SELECT p.subject,p.username,p.status,p.scope,p.created_at,p.last_login_at,s.expires_at
 		FROM admin_sessions s JOIN admin_principals p ON p.subject=s.subject
-		WHERE s.token_hash=? AND p.status='active'`, hash).
+		WHERE s.token_hash=? AND p.status=?`, hash, StatusActive).
 		Scan(&p.Subject, &p.Username, &p.Status, &p.Scope, &p.CreatedAt, &p.LastLoginAt, &expires)
 	p.TenantIDs = []string{}
 	if errors.Is(err, sql.ErrNoRows) {

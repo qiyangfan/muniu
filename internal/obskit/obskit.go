@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -173,6 +174,22 @@ func ferrWrap(class, kind, msg string, err error) *Error {
 	return &Error{Class: class, Msg: kind + ": " + msg + ": " + err.Error(), err: err}
 }
 
+// NewError 观测失败信封构造口:balance/quota 各自的解析/业务错误分类共用同一 Error
+// 类型,消息由调用方自带 "balance: "/"quota: " 前缀(与 FetchJSON 的 kind 拼接语义一致)。
+func NewError(class, format string, args ...any) *Error {
+	return &Error{Class: class, Msg: fmt.Sprintf(format, args...)}
+}
+
+// NewRequestError 出站请求失败的统一归类口:ctx 截止归 timeout、其余归 network——
+// 超时与网络故障在余额/额度源的告警与重试语义中不同类,特判单源在此,FetchJSON 与
+// 各签名查询器(自管 HTTP 的云账务路径)共用;错误链保留供 errors.Is 穿透。
+func NewRequestError(kind, msg string, err error) *Error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ferrWrap(ClassTimeout, kind, msg, err)
+	}
+	return ferrWrap(ClassNetwork, kind, msg, err)
+}
+
 // FetchJSON GET 观测端点并解码 JSON。authMode:"bearer"(Authorization: Bearer <key>)
 // 或 "rawAuth"(裸 Authorization 值,如 GLM);cl nil = 共享 DefaultHTTP。
 // 解码恒开 UseNumber:金额整数纪律在出站侧同样生效,数值一律不经 float64。
@@ -194,7 +211,7 @@ func FetchJSON(ctx context.Context, cl *http.Client, endpoint, key, authMode, ki
 	req.Header.Set("Accept", "application/json")
 	resp, err := cl.Do(req)
 	if err != nil {
-		return ferrWrap(ClassNetwork, kind, "请求上游失败", err)
+		return NewRequestError(kind, "请求上游失败", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {

@@ -50,16 +50,26 @@ const (
 // RejectReasonLimit 拒绝理由宿主侧截断上限，单位字节。
 const RejectReasonLimit = 512
 
+// wasmPageSizeKiB wasm 线性内存页大小恒 64KiB（wasm 规范），MiB↔页换算单源于此，
+// 装配层与文案不得自带 /16、*64 等因子。
+const wasmPageSizeKiB = 64
+
+// memoryPagesPerMiB 1 MiB 的页数（1024KiB / 64KiB = 16）。
+const memoryPagesPerMiB = 1024 / wasmPageSizeKiB
+
 // ResourceDefaults 资源限制默认值，全部可按插件配置覆盖。
 const (
 	DefaultMemoryLimitPages = 1024 // 64 MiB，每页 64 KiB。
-	DefaultTimeoutMs        = 50   // 单次调用超时。
-	DefaultPoolSize         = 8    // 每插件实例池。
-	DefaultIdleTTLMs        = 60_000
-	MaxIdleTTLMs            = 24 * 60 * 60 * 1000 // 空闲回收 TTL 硬顶 24h。
-	MaxTimeoutMs            = 10_000              // 单次调用超时硬顶，与 config 层 plugins 校验同值。
-	MaxMemoryLimitPages     = 4096                // 256 MiB 配置硬顶，防误配拖垮宿主；超限 wazero 会 panic，必须在入口钳制。
-	MaxPoolSize             = 64
+	// DefaultMemoryLimitMiB 内存缺省的 MiB 表达，与 DefaultMemoryLimitPages 同一缺省的
+	// 两种声明单位；config memory_limit_mib 的「0 取缺省 64」锚定于此。
+	DefaultMemoryLimitMiB = DefaultMemoryLimitPages / memoryPagesPerMiB
+	DefaultTimeoutMs      = 50 // 单次调用超时。
+	DefaultPoolSize       = 8  // 每插件实例池。
+	DefaultIdleTTLMs      = 60_000
+	MaxIdleTTLMs          = 24 * 60 * 60 * 1000 // 空闲回收 TTL 硬顶 24h。
+	MaxTimeoutMs          = 10_000              // 单次调用超时硬顶，与 config 层 plugins 校验同值。
+	MaxMemoryLimitPages   = 4096                // 256 MiB 配置硬顶，防误配拖垮宿主；超限 wazero 会 panic，必须在入口钳制。
+	MaxPoolSize           = 64
 	// DefaultProbeTimeoutMs 注册探测即实例化、版本、start 的超时下限：plugin_start
 	// 可能做重初始化如编译正则，按调用超时的倍数给足，但不允许注册链无界挂死。
 	DefaultProbeTimeoutMs = 2_000

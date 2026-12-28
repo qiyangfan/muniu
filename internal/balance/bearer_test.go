@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/solvela/muniu/internal/obskit"
 )
 
 func TestFor_注册表值域(t *testing.T) {
@@ -91,23 +93,23 @@ func TestDeepseek_多币种取首条与失败路径(t *testing.T) {
 	srv = newBalanceStub(t, 500, `{}`)
 	q, _ = For(SourceDeepseek, SourceConfig{BaseURL: srv.URL})
 	_, err := q.Query(context.Background(), "k")
-	var qe *QueryError
-	if !errors.As(err, &qe) || qe.Class != ClassHTTP {
-		t.Fatalf("500 应归 ClassHTTP: %v", err)
+	var oe *obskit.Error
+	if !errors.As(err, &oe) || oe.Class != obskit.ClassHTTP {
+		t.Fatalf("500 应归 obskit.ClassHTTP: %v", err)
 	}
 	// 缺字段
 	srv = newBalanceStub(t, 200, `{"is_available":true,"balance_infos":[]}`)
 	q, _ = For(SourceDeepseek, SourceConfig{BaseURL: srv.URL})
 	_, err = q.Query(context.Background(), "k")
-	if !errors.As(err, &qe) || qe.Class != ClassParse {
-		t.Fatalf("缺 balance_infos 应归 ClassParse: %v", err)
+	if !errors.As(err, &oe) || oe.Class != obskit.ClassParse {
+		t.Fatalf("缺 balance_infos 应归 obskit.ClassParse: %v", err)
 	}
 	// 401 → 凭证类
 	srv = newBalanceStub(t, 401, `{"error":{}}`)
 	q, _ = For(SourceDeepseek, SourceConfig{BaseURL: srv.URL})
 	_, err = q.Query(context.Background(), "k")
-	if !errors.As(err, &qe) || qe.Class != ClassCredential {
-		t.Fatalf("401 应归 ClassCredential: %v", err)
+	if !errors.As(err, &oe) || oe.Class != obskit.ClassCredential {
+		t.Fatalf("401 应归 obskit.ClassCredential: %v", err)
 	}
 }
 
@@ -123,9 +125,9 @@ func TestMoonshot_数值形态解析(t *testing.T) {
 	srv = newBalanceStub(t, 200, `{"code":1,"message":"余额异常","status":false}`)
 	q, _ = For(SourceMoonshot, SourceConfig{BaseURL: srv.URL})
 	_, err := q.Query(context.Background(), "k")
-	var qe *QueryError
-	if !errors.As(err, &qe) || qe.Class != ClassUpstream {
-		t.Fatalf("业务错误应归 ClassUpstream: %v", err)
+	var oe *obskit.Error
+	if !errors.As(err, &oe) || oe.Class != obskit.ClassUpstream {
+		t.Fatalf("业务错误应归 obskit.ClassUpstream: %v", err)
 	}
 }
 
@@ -171,9 +173,9 @@ func TestBillingCompat_求差与护栏(t *testing.T) {
 	guard := newBalanceStub(t, 200, `{"hard_limit_usd":500000000,"total_usage":0}`)
 	q, _ = For(SourceBillingCompat, SourceConfig{BaseURL: guard.URL})
 	_, err := q.Query(context.Background(), "k")
-	var qe *QueryError
-	if !errors.As(err, &qe) || qe.Class != ClassParse {
-		t.Fatalf("量级护栏应 ClassParse: %v", err)
+	var oe *obskit.Error
+	if !errors.As(err, &oe) || oe.Class != obskit.ClassParse {
+		t.Fatalf("量级护栏应 obskit.ClassParse: %v", err)
 	}
 	// 单端点失败整体失败
 	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -186,7 +188,7 @@ func TestBillingCompat_求差与护栏(t *testing.T) {
 	t.Cleanup(broken.Close)
 	q, _ = For(SourceBillingCompat, SourceConfig{BaseURL: broken.URL})
 	_, err = q.Query(context.Background(), "k")
-	if !errors.As(err, &qe) || qe.Class != ClassHTTP {
+	if !errors.As(err, &oe) || oe.Class != obskit.ClassHTTP {
 		t.Fatalf("usage 端点失败应整体失败: %v", err)
 	}
 
@@ -249,13 +251,13 @@ func TestQuery_超时经ctx承载(t *testing.T) {
 		t.Fatalf("超时应失败")
 	}
 	// ctx 截止必须穿透包装归类为 timeout(%w 保留错误链),不得退化为 network
-	if classifyQueryErr(err) != ClassTimeout {
-		t.Fatalf("超时应归 ClassTimeout,实际 %v", err)
+	if classifyQueryErr(err) != obskit.ClassTimeout {
+		t.Fatalf("超时应归 obskit.ClassTimeout,实际 %v", err)
 	}
 }
 
 // TestForWithClient_注入client 渠道声明出站代理时,余额查询必须经装配注入的 client
-// (标记头可证);nil 注入保持共享 balanceHTTP 现状语义。渠道代理覆盖余额查询面,与推理/探针同纪律。
+// (标记头可证);nil 注入保持共享客户端(obskit.DefaultHTTP)现状语义。渠道代理覆盖余额查询面,与推理/探针同纪律。
 func TestForWithClient_注入client(t *testing.T) {
 	var seen atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

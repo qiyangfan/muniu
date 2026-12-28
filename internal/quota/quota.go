@@ -8,7 +8,6 @@ package quota
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -76,7 +75,7 @@ func (e ErrUnknownSource) Error() string {
 }
 
 // For 按 kind 构造查询器;none 返回 nil(零查询行为)。cl 绑定渠道出站 client
-// (渠道声明代理时由装配层注入);nil = 共享 quotaHTTP。
+// (渠道声明代理时由装配层注入);nil = 共享 obskit.DefaultHTTP(与旧 quotaHTTP 同为零值 client)。
 func For(kind string, cfg SourceConfig, cl *http.Client) (Querier, error) {
 	switch kind {
 	case KindNone, KindClaudeOAuth:
@@ -102,54 +101,11 @@ func For(kind string, cfg SourceConfig, cl *http.Client) (Querier, error) {
 	}
 }
 
-// 查询失败归类:与 balance Class 同纪律(留痕载荷区分度)。
-const (
-	ClassTimeout    = "timeout"
-	ClassNetwork    = "network"
-	ClassHTTP       = "http"
-	ClassParse      = "parse"
-	ClassCredential = "credential"
-	ClassUpstream   = "upstream"
-)
-
-// QueryError 带归类的查询失败(评估循环据此写留痕日志)。
-type QueryError struct {
-	Class string
-	Msg   string
-	err   error
-}
-
-func (e *QueryError) Error() string { return e.Msg }
-
-func (e *QueryError) Unwrap() error { return e.err }
-
-func qerr(class, format string, args ...any) *QueryError {
-	return &QueryError{Class: class, Msg: fmt.Sprintf(format, args...)}
-}
-
-func qerrWrap(class string, err error, msg string) *QueryError {
-	return &QueryError{Class: class, Msg: msg + ": " + err.Error(), err: err}
-}
-
-// quotaHTTP 共享客户端;超时由评估循环统一经 ctx 注入。取数件已单源 obskit 后,
-// 本包 volc/anthropic 自管响应解析路径仍沿用此共享客户端。
-var quotaHTTP = &http.Client{}
-
+// 查询失败归类与错误信封单源 obskit(*obskit.Error + Class 字符串常量,与 balance 同值域):
+// 评估循环 recordFailure 与 minimax 回退判定经 errors.As(*obskit.Error) 取 Class;
+// 取数单源 obskit.FetchJSON(UseNumber 恒开,金额零 float 纪律),本包不再保留转接层。
 // authHeader 形态逐家实证(GLM 官方插件源码为裸 Authorization 值不带 Bearer 前缀,
-// 其余为 Bearer):mode 取 rawAuth/bearer。
-// 取数单源 obskit.FetchJSON(UseNumber 恒开,金额零 float 纪律对齐 balance 侧);
-// 错误转回本包 *QueryError 以保住评估循环 errors.As 消费契约。
-func fetchJSON(ctx context.Context, cl *http.Client, endpoint, key, authMode string, out any) error {
-	err := obskit.FetchJSON(ctx, cl, endpoint, key, authMode, "quota", out)
-	if err == nil {
-		return nil
-	}
-	var oe *obskit.Error
-	if errors.As(err, &oe) {
-		return qerr(oe.Class, "%s", oe.Msg)
-	}
-	return err
-}
+// 其余为 Bearer):各查询器取数处按家传 rawAuth/bearer。
 
 // origin 从 base_url 提取 scheme://host(与 balance.origin 同语义:各家额度端点路径
 // 固定,只继承渠道 base_url 的协议与主机);提取逻辑单源 obskit.Origin。

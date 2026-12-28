@@ -2,12 +2,10 @@
 package proxy
 
 import (
-	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
-	"sync/atomic"
-	"time"
 
 	"github.com/solvela/muniu/internal/adapter"
 	"github.com/solvela/muniu/internal/config"
@@ -64,21 +62,16 @@ func (p *Proxy) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 // embeddings 输入同样承载业务载荷，脱敏必须在出站与计量之前。
 func (p *Proxy) embeddingPluginHook(tw *trackWriter, r *http.Request, topo *topologySnapshot, body []byte,
 	req *protocol.EmbeddingRequest, cands []config.Candidate) (*protocol.EmbeddingRequest, []config.Candidate, bool) {
-	var nreq *protocol.EmbeddingRequest
-	failed := p.rewriteModelHook(tw, r, topo, body, "插件改写后的请求体不是合法请求",
-		func(body []byte) (string, error) {
-			parsed, err := protocol.ParseEmbeddingRequest(body)
-			if err == nil {
-				nreq = parsed
-			}
+	failed := parsedModelHook(p, tw, r, topo, body, "插件改写后的请求体不是合法请求",
+		func(b []byte) (*protocol.EmbeddingRequest, string, error) {
+			parsed, err := protocol.ParseEmbeddingRequest(b)
 			if err != nil {
-				return "", err
+				return nil, "", err
 			}
-			return parsed.Model, nil
+			return parsed, parsed.Model, nil
 		},
-		func(model string) bool {
+		func(nreq *protocol.EmbeddingRequest, model string) {
 			req, cands = nreq, topo.routes[model]
-			return true
 		})
 	return req, cands, failed
 }
@@ -134,61 +127,52 @@ func (p *Proxy) attemptEmbeddings(
 // execEmbedding 出站执行：首 token 超时复用非流式 chat 档，上游僵死不可无限悬挂。
 func (p *Proxy) execEmbedding(w http.ResponseWriter, r *http.Request, upstream *http.Client, adI adapter.Adapter,
 	out *adapter.Outbound, m *meterState) (bool, failover.ErrorClass) {
-	// 首 token 超时复用非流式 chat 的 FirstToken 档：embeddings 为非流式单形态，僵死上游不可无限悬挂
-	opCtx, opCancel := context.WithCancel(r.Context())
-	defer opCancel()
-	var firstTokFired atomic.Bool
-	firstTok := time.AfterFunc(p.firstTokenTimeout(m), func() {
-		firstTokFired.Store(true)
-		opCancel()
-	})
-	defer firstTok.Stop()
-
-	upReq, err := p.outboundRequest(r, opCtx, out)
-	if err != nil {
+	iss := p.issueUpstream(w, r, upstream, out, m, nil, func() (bool, failover.ErrorClass) {
 		p.writeError(w, r, protocol.TypeInternal, "internal", "出站请求构造失败")
 		return true, failover.ClassUnknown
+	})
+	// resp 为 nil 即出站阶段已终结:handled=true(已写信封/断连静默)或 false(dial 失败/首 token
+	// 超时,候选循环换道),原样上抛,与旧内联早退逐点一致。
+	if iss.resp == nil {
+		return iss.handled, iss.class
 	}
-	resp, err := upstream.Do(upReq)
-	if err != nil {
-		return p.classifyTransportErr(w, r, err, &firstTokFired, m)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return p.embeddingNon2xx(w, r, adI, m, resp)
+	defer iss.cancel()
+	defer func() { _ = iss.resp.Body.Close() }()
+	if iss.resp.StatusCode != http.StatusOK {
+		return p.embeddingNon2xx(w, r, adI, m, iss.resp)
 	}
 
-	outBody, usageRaw, rerr := readAndRewrite(adI, resp)
+	outBody, usageRaw, rerr := readAndRewrite(adI, iss.resp)
 	if rerr != nil {
 		// 未向客户端写过任何字节：不写头直接归类，交候选循环统一出口，与 chat 非流式一致。
-		m.status, m.class = "error", failover.ClassMidStreamFail
+		m.status, m.class = statusError, failover.ClassMidStreamFail
 		p.logger.Warn("embeddings 响应读取失败", "request_id", loggingRequestID(r.Context()), "error_detail", rerr.Error())
 		return true, failover.ClassMidStreamFail
 	}
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
+	if ct := iss.resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(outBody)
-	if len(usageRaw) > 0 && string(usageRaw) != "null" {
-		m.usageFrames = append(m.usageFrames, usageRaw)
-	} else {
-		m.est = true
-	}
+	m.absorbUsage(usageRaw)
 	return true, ""
 }
 
 // embeddingNon2xx 上游非 2xx：归类并记录可读 message，信封由候选循环统一输出。
 func (p *Proxy) embeddingNon2xx(w http.ResponseWriter, r *http.Request, ad adapter.Adapter,
 	m *meterState, resp *http.Response) (bool, failover.ErrorClass) {
-	return true, p.absorbNon2xx(r, ad, m, resp, readNon2xxBody(resp), false, false)
+	return true, p.absorbNon2xx(r, ad, m, resp, readNon2xxBody(resp), stashNone)
 }
 
 // readAndRewrite 读全量响应并经适配器改写/抽取 usage。
+// 超限截断按读失败同族处置(交候选循环换道),不回截断 2xx 体。
 func readAndRewrite(ad adapter.Adapter, resp *http.Response) ([]byte, json.RawMessage, error) {
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxNonStreamBody))
-	if err != nil {
-		return nil, nil, err
+	b, rerr, truncated := readBodyCapped(resp.Body, maxNonStreamBody)
+	if rerr != nil {
+		return nil, nil, rerr
+	}
+	if truncated {
+		return nil, nil, fmt.Errorf("响应体超过 %d 字节上限", maxNonStreamBody)
 	}
 	return ad.RewriteResponse(b)
 }

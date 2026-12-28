@@ -198,6 +198,85 @@ func TestOAuthAccounts_回调state重放拒绝与授权完成落库(t *testing.T
 	}
 }
 
+// TestOAuthCallback_审计留痕 回调是 GET,不经过 auditOperators 变更审计,处理器必须
+// 显式留痕:成功 ok 一行、state 重放 denied 一行;凭据/token 值绝不入 detail。
+func TestOAuthCallback_审计留痕(t *testing.T) {
+	db := openDB(t)
+	now := time.Now()
+	if err := store.CreateOAuthAccount(context.Background(), db, store.OAuthAccountRow{
+		ID: "acc-a1", ProviderType: "claude", Status: store.OAuthStatusAuthFailed, StatusReason: "stale",
+		AccessToken: "old", RefreshToken: "rt-old", ExpiresAt: now.Add(time.Hour),
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("建账号: %v", err)
+	}
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "at-audit", "refresh_token": "rt-audit", "expires_in": 3600,
+		})
+	}))
+	defer tokenSrv.Close()
+	flow := oauth.NewFlow(oauth.Config{
+		AuthorizeURL: tokenSrv.URL + "/authorize",
+		TokenURL:     tokenSrv.URL + "/token",
+		ClientID:     "cid",
+		CallbackURL:  "http://127.0.0.1:8787/admin/v1/oauth/callback",
+	}, tokenSrv.Client(), nil)
+	h := newOAuthAdmin(t, db, "tok", nil, flow)
+
+	// 成功回调 → ok 行(重授权分支,归因到账号 id)
+	code, body := call(t, h, "POST", "/admin/v1/oauth/authorize", "tok", `{"account_id":"acc-a1"}`)
+	if code != 200 {
+		t.Fatalf("授权发起应 200, got %d: %s", code, body)
+	}
+	var resp struct {
+		AuthorizeURL string `json:"authorize_url"`
+	}
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatalf("响应解析: %v", err)
+	}
+	state := resp.AuthorizeURL[strings.Index(resp.AuthorizeURL, "state=")+len("state="):]
+	if code, _ := call(t, h, "GET", "/admin/v1/oauth/callback?code=the-code&state="+state, "", ""); code != 200 {
+		t.Fatalf("成功回调应 200, got %d", code)
+	}
+	// state 重放 → denied 行
+	if code, _ := call(t, h, "GET", "/admin/v1/oauth/callback?code=the-code&state="+state, "", ""); code != 400 {
+		t.Fatalf("重放应 400, got %d", code)
+	}
+
+	items, _, err := store.ListAdminAudit(context.Background(), db, "", 50)
+	if err != nil {
+		t.Fatalf("读审计: %v", err)
+	}
+	var okRow, deniedRow *store.AdminAudit
+	for i := range items {
+		if items[i].Action != "oauth.callback" {
+			continue
+		}
+		switch items[i].Outcome {
+		case "ok":
+			okRow = &items[i]
+		case "denied":
+			deniedRow = &items[i]
+		}
+	}
+	if okRow == nil || okRow.TargetID != "acc-a1" || okRow.ActorKind != "federated" {
+		t.Fatalf("成功回调缺 ok 审计行或归因失真: %+v", okRow)
+	}
+	if deniedRow == nil || !strings.Contains(deniedRow.Detail, "state_invalid") {
+		t.Fatalf("重放缺 denied 审计行或原因码缺失: %+v", deniedRow)
+	}
+	// 凭据值任何形态不得入审计 detail(含新凭据、账号内的旧值)
+	for _, row := range []*store.AdminAudit{okRow, deniedRow} {
+		for _, secret := range []string{"at-audit", "rt-audit", "rt-old"} {
+			if strings.Contains(row.Detail, secret) {
+				t.Fatalf("审计 detail 泄漏凭据 %q: %s", secret, row.Detail)
+			}
+		}
+	}
+}
+
 func TestOAuthAccounts_短凭据全掩码与DB故障500(t *testing.T) {
 	db := openDB(t)
 	h := newOAuthAdmin(t, db, "tok", nil, nil)

@@ -126,6 +126,6 @@ func PruneKeyCooldowns(ctx context.Context, db *sql.DB, provider string, keep ma
 	return nil
 }
 
-// cooldownTime 与 balance 族同一时间纪律:RFC3339 UTC,秒级截断。
-// cooldownTime 冷却时刻序列化(RFC3339 UTC 秒级截断);实现单源 obskit.RFC3339。
+// cooldownTime 冷却时刻序列化(RFC3339 UTC 秒级截断);实现单源 obskit.RFC3339,
+// 与 balance 族同一时间纪律。
 func cooldownTime(t time.Time) string { return obskit.RFC3339(t) }

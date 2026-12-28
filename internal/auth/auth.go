@@ -144,7 +144,7 @@ func CreateKey(ctx context.Context, db *sql.DB, tenant, name string, rpm int64, 
 	return plaintext, &KeyRecord{
 		ID: id, TenantID: tenant, Name: name, Prefix: plaintext[:12], RPMLimit: rpm,
 		TPMLimit: opts.TPMLimit, DailyQuotaCredits: opts.DailyQuotaCredits, ExpiresAt: opts.ExpiresAt,
-		Status: "active", Disabled: false, MaxRequestCostCredits: opts.MaxRequestCostCredits,
+		Status: store.StatusActive, Disabled: false, MaxRequestCostCredits: opts.MaxRequestCostCredits,
 		AllowedModels: allowed,
 	}, nil
 }
@@ -199,7 +199,7 @@ func insertAPIKey(ctx context.Context, db *sql.DB, r apiKeyRow) error {
 	_, err := db.ExecContext(ctx, `INSERT INTO api_keys (id, tenant_id, name, key_hash, prefix, status,
 		rpm_limit, tpm_limit, daily_quota_credits, expires_at, max_request_cost_credits, allowed_models, created_at)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		r.id, r.tenantID, r.name, r.hash, r.prefix, "active",
+		r.id, r.tenantID, r.name, r.hash, r.prefix, store.StatusActive,
 		r.rpm, r.opts.TPMLimit, r.opts.DailyQuotaCredits, r.expires, r.opts.MaxRequestCostCredits,
 		r.allowed, r.now)
 	return err
@@ -324,25 +324,23 @@ func execKeyUpdate(ctx context.Context, db *sql.DB, sets []string, args []any) (
 	return res, nil
 }
 
-// keyRecordByID 按 id 读回执，供 Update 后回传最新行；不存在返回 ErrNotFound。
-func keyRecordByID(ctx context.Context, db *sql.DB, keyID string) (*KeyRecord, error) {
+// keyRecordCols 回执行读取列清单,单行回读与列表查询共用(增列只改这一处)。
+const keyRecordCols = `id, tenant_id, name, prefix, rpm_limit, tpm_limit, daily_quota_credits,
+	expires_at, status, disabled_at, max_request_cost_credits, allowed_models`
+
+// scanKeyRecord 扫 key 回执行,单行与列表共用:过期/白名单列解析与 store 读侧同一纪律,
+// 宁拒不放行(损坏行按错误返回,不放行时间或白名单语义不明的凭据)。
+func scanKeyRecord(scanner interface{ Scan(...any) error }) (KeyRecord, error) {
 	var r KeyRecord
 	var exp, dis, allow sql.NullString
-	err := db.QueryRowContext(ctx, `SELECT id, tenant_id, name, prefix, rpm_limit, tpm_limit, daily_quota_credits,
-		expires_at, status, disabled_at, max_request_cost_credits, allowed_models
-		FROM api_keys WHERE id = ?`, keyID).
-		Scan(&r.ID, &r.TenantID, &r.Name, &r.Prefix, &r.RPMLimit, &r.TPMLimit, &r.DailyQuotaCredits,
-			&exp, &r.Status, &dis, &r.MaxRequestCostCredits, &allow)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, store.ErrNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("auth: 读 api_key: %w", err)
+	if err := scanner.Scan(&r.ID, &r.TenantID, &r.Name, &r.Prefix, &r.RPMLimit, &r.TPMLimit,
+		&r.DailyQuotaCredits, &exp, &r.Status, &dis, &r.MaxRequestCostCredits, &allow); err != nil {
+		return r, err
 	}
 	if exp.Valid && exp.String != "" {
 		t, perr := time.Parse(time.RFC3339, exp.String)
 		if perr != nil {
-			return nil, fmt.Errorf("auth: api_key %s expires_at 非法: %w", r.Prefix, perr)
+			return r, fmt.Errorf("auth: api_key %s expires_at 非法: %w", r.Prefix, perr)
 		}
 		r.ExpiresAt = &t
 	}
@@ -351,18 +349,31 @@ func keyRecordByID(ctx context.Context, db *sql.DB, keyID string) (*KeyRecord, e
 	r.Disabled = dis.Valid && dis.String != ""
 	allowed, perr := store.ParseAllowlist(allow)
 	if perr != nil {
-		return nil, fmt.Errorf("auth: api_key %s: %w", r.Prefix, perr)
+		return r, fmt.Errorf("auth: api_key %s: %w", r.Prefix, perr)
 	}
 	r.AllowedModels = allowed
+	return r, nil
+}
+
+// keyRecordByID 按 id 读回执，供 Update 后回传最新行；不存在返回 ErrNotFound。
+func keyRecordByID(ctx context.Context, db *sql.DB, keyID string) (*KeyRecord, error) {
+	r, err := scanKeyRecord(db.QueryRowContext(ctx,
+		`SELECT `+keyRecordCols+` FROM api_keys WHERE id = ?`, keyID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("auth: 读 api_key: %w", err)
+	}
 	return &r, nil
 }
 
 // RevokeKeyByPrefix 按 prefix 吊销，管理命令入口；返回吊销行数。
 func RevokeKeyByPrefix(ctx context.Context, db *sql.DB, prefix string) (int64, error) {
 	res, err := db.ExecContext(ctx, `UPDATE api_keys
-		SET status = 'revoked', revoked_at = ?
-		WHERE prefix = ? AND status = 'active'`,
-		time.Now().UTC().Format(time.RFC3339), prefix)
+		SET status = ?, revoked_at = ?
+		WHERE prefix = ? AND status = ?`,
+		store.StatusRevoked, time.Now().UTC().Format(time.RFC3339), prefix, store.StatusActive)
 	if err != nil {
 		return 0, fmt.Errorf("auth: 吊销 api_key: %w", err)
 	}
@@ -390,8 +401,7 @@ func sqlPlaceholders(n int) string {
 
 // listKeysSQL 组装读侧查询;IN 占位符数量按切片长度生成,值全部参数绑定。
 func listKeysSQL(tenantIDs []string) (string, []any) {
-	q := `SELECT id, tenant_id, name, prefix, rpm_limit, tpm_limit, daily_quota_credits,
-		expires_at, status, disabled_at, max_request_cost_credits, allowed_models
+	q := `SELECT ` + keyRecordCols + `
 		FROM api_keys`
 	var args []any
 	if len(tenantIDs) > 0 {
@@ -413,25 +423,10 @@ func listKeys(ctx context.Context, db *sql.DB, tenantIDs []string) ([]KeyRecord,
 	defer func() { _ = rows.Close() }()
 	var out []KeyRecord
 	for rows.Next() {
-		var r KeyRecord
-		var exp, dis, allow sql.NullString
-		if err := rows.Scan(&r.ID, &r.TenantID, &r.Name, &r.Prefix, &r.RPMLimit, &r.TPMLimit,
-			&r.DailyQuotaCredits, &exp, &r.Status, &dis, &r.MaxRequestCostCredits, &allow); err != nil {
-			return nil, fmt.Errorf("auth: 扫 api_key 行: %w", err)
+		r, serr := scanKeyRecord(rows)
+		if serr != nil {
+			return nil, fmt.Errorf("auth: 扫 api_key 行: %w", serr)
 		}
-		if exp.Valid && exp.String != "" {
-			t, perr := time.Parse(time.RFC3339, exp.String)
-			if perr != nil {
-				return nil, fmt.Errorf("auth: api_key %s expires_at 非法: %w", r.Prefix, perr)
-			}
-			r.ExpiresAt = &t
-		}
-		r.Disabled = dis.Valid && dis.String != ""
-		allowed, perr := store.ParseAllowlist(allow)
-		if perr != nil {
-			return nil, fmt.Errorf("auth: api_key %s: %w", r.Prefix, perr)
-		}
-		r.AllowedModels = allowed
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -439,7 +434,11 @@ func listKeys(ctx context.Context, db *sql.DB, tenantIDs []string) ([]KeyRecord,
 
 // ---- 校验中间件 ----
 
-// Options 校验缓存参数，零值取默认：TTL 10s、容量 10k。
+// DefaultVerifierTTL 鉴权缓存收敛缺省时长；keys CLI 文案（吊销/启停提示的「至多 X 内收敛」）
+// 与本值同源，改动此处 CLI 与网关同步生效。
+const DefaultVerifierTTL = 10 * time.Second
+
+// Options 校验缓存参数，零值取默认：TTL DefaultVerifierTTL、容量 10k。
 // 平台 key：Secrets 空即未启用，mk2- 一律拒绝；RevocationsRequired=true（managed）时
 // 未收到过有效吊销快照前平台 key 一律拒绝（安全类 fail-closed）。
 type Options struct {
@@ -501,7 +500,7 @@ type ctxKey struct{}
 // NewVerifier 构造校验器；吊销名单由控制快照经 ApplyRevocations 推送。
 func NewVerifier(_ context.Context, db *sql.DB, opts Options, logger *slog.Logger) *Verifier {
 	if opts.TTL <= 0 {
-		opts.TTL = 10 * time.Second
+		opts.TTL = DefaultVerifierTTL
 	}
 	if opts.Capacity <= 0 {
 		opts.Capacity = 10_000
@@ -683,7 +682,7 @@ func (v *Verifier) verifyLookup(ctx context.Context, raw string) (*KeyInfo, erro
 
 // keyUsable key 行可服务判定(吊销 → 停用 → 租户冻结):三项各有对外区分语义,顺序即优先级。
 func keyUsable(row *store.APIKey) error {
-	if row.Status != "active" {
+	if row.Status != store.StatusActive {
 		return errors.New("key 已吊销或禁用")
 	}
 	// 可逆停用：吊销优先已判，此处补停用判定；哨兵供 Middleware 区分文案
@@ -691,7 +690,7 @@ func keyUsable(row *store.APIKey) error {
 		return errKeyDisabled
 	}
 	// 租户级冻结：管理面 disable 租户必须对数据面即时生效，租户状态随本查询 JOIN 返回
-	if row.TenantStatus != "" && row.TenantStatus != "active" {
+	if row.TenantStatus != "" && row.TenantStatus != store.StatusActive {
 		return errors.New("租户已禁用")
 	}
 	return nil

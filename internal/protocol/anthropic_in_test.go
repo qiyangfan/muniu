@@ -9,6 +9,19 @@ import (
 	"testing"
 )
 
+// translateMessages 测试辅助:Ex 双形态归并为旧翻译路径的 error 语义(Fatal/Ineligible 皆报错)。
+// legacy wrapper(TranslateMessagesRequest)已拆除,断言粒度维持不变。
+func translateMessages(body string) (*ChatRequest, error) {
+	res := TranslateMessagesRequestEx([]byte(body))
+	switch {
+	case res.Fatal != nil:
+		return nil, res.Fatal
+	case res.Ineligible != nil:
+		return nil, res.Ineligible
+	}
+	return res.Chat, nil
+}
+
 // TestTranslateMessages_基础映射 请求侧映射核心格：system 提升、字符串快捷、
 // max_tokens/temperature/top_p/stop 透传。
 func TestTranslateMessages_基础映射(t *testing.T) {
@@ -18,7 +31,7 @@ func TestTranslateMessages_基础映射(t *testing.T) {
 		"messages":[{"role":"user","content":"你好"}],
 		"stop_sequences":["END"],"stream":false
 	}`
-	req, err := TranslateMessagesRequest([]byte(body))
+	req, err := translateMessages(body)
 	if err != nil {
 		t.Fatalf("翻译失败: %v", err)
 	}
@@ -61,7 +74,7 @@ func TestTranslateMessages_工具全链(t *testing.T) {
 			]}
 		]
 	}`
-	req, err := TranslateMessagesRequest([]byte(body))
+	req, err := translateMessages(body)
 	if err != nil {
 		t.Fatalf("翻译失败: %v", err)
 	}
@@ -111,16 +124,16 @@ func TestTranslateMessages_拒绝与丢弃清单(t *testing.T) {
 		{"角色非法", `{"model":"m","messages":[{"role":"tool","content":"x"}]}`, CodeInputInvalid},
 	}
 	for _, c := range cases {
-		_, err := TranslateMessagesRequest([]byte(c.body))
+		_, err := translateMessages(c.body)
 		var ue *MessagesUnsupportedError
 		if err == nil || !errors.As(err, &ue) || ue.Code != c.ICode {
 			t.Fatalf("%s: 应拒绝 %s,实际 %v", c.name, c.ICode, err)
 		}
 	}
 	// thinking 块丢弃 + any→required
-	ok, err := TranslateMessagesRequest([]byte(`{"model":"m","tool_choice":{"type":"any"},"messages":[
+	ok, err := translateMessages(`{"model":"m","tool_choice":{"type":"any"},"messages":[
 		{"role":"assistant","content":[{"type":"thinking","thinking":"..."},{"type":"text","text":"答"}]},
-		{"role":"user","content":"继续"}]}`))
+		{"role":"user","content":"继续"}]}`)
 	if err != nil {
 		t.Fatalf("thinking 块应丢弃而非拒绝: %v", err)
 	}

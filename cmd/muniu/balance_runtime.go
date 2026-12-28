@@ -159,7 +159,11 @@ func balanceSources(
 	base map[string]balance.ChannelBinding, proxyRef func() *proxy.Proxy, logger *slog.Logger,
 ) func() map[string]balance.ChannelBinding {
 	return func() map[string]balance.ChannelBinding {
-		providers, pools := proxyRef().Topology()
+		px := proxyRef()
+		if px == nil {
+			return nil // 首轮评估早于 proxy 装配完成:空集跳过,下一轮拓扑已就绪(与 healthSources 同形)
+		}
+		providers, pools := px.Topology()
 		out := make(map[string]balance.ChannelBinding, len(base))
 		for _, p := range providers {
 			binding, ok := balanceSnapshot(base, p, pools[p.Name].Snapshot(), logger)

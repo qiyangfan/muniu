@@ -53,7 +53,7 @@ func (s *AdminService) LoginFederated(
 	if err != nil {
 		return "", store.AdminPrincipal{}, err
 	}
-	if p.Status != "active" {
+	if p.Status != store.StatusActive {
 		return "", store.AdminPrincipal{}, ErrAdminCredentials
 	}
 	return s.openSession(ctx, p, now)

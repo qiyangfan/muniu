@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/solvela/muniu/internal/auth"
+	"github.com/solvela/muniu/internal/protocol"
 )
 
 // 内部嵌入 key 的名称；明文不可恢复故无法复用，每次启动重签并吊销旧 key。
@@ -75,15 +76,17 @@ func (w *recorder) Write(p []byte) (int, error) {
 }
 func (w *recorder) Flush() {}
 
-// bindEmbedder 把「进程内自调用 /v1/embeddings」的嵌入函数绑定到 lateEmbedder。
+// bindEmbedder 把「进程内自调用 /v1/embeddings」的嵌入函数绑定到 lateEmbedder；
+// 请求/响应 DTO 单源 protocol 包，本层只做 HTTP 自调用编排。
 func bindEmbedder(late *lateEmbedder, handler http.Handler, embedKey string) {
 	late.set(func(ctx context.Context, model, input string) ([]float32, error) {
 		// body 必须经 json.Marshal 构造：fmt %q 按 Go 字面量转义，\v/\x01 等控制字符
 		// 不在 JSON 转义白名单内，会产出非法 JSON 使嵌入通道整链失效。
-		body, err := json.Marshal(struct {
-			Model string `json:"model"`
-			Input string `json:"input"`
-		}{Model: model, Input: input})
+		inputJSON, err := json.Marshal(input)
+		if err != nil {
+			return nil, fmt.Errorf("embedder: 构造嵌入请求: %w", err)
+		}
+		body, err := json.Marshal(protocol.EmbeddingRequest{Model: model, Input: inputJSON})
 		if err != nil {
 			return nil, fmt.Errorf("embedder: 构造嵌入请求: %w", err)
 		}
@@ -97,11 +100,7 @@ func bindEmbedder(late *lateEmbedder, handler http.Handler, embedKey string) {
 		if rw.code != http.StatusOK {
 			return nil, fmt.Errorf("embedder: 嵌入通道状态 %d", rw.code)
 		}
-		var resp struct {
-			Data []struct {
-				Embedding []float32 `json:"embedding"`
-			} `json:"data"`
-		}
+		var resp protocol.EmbeddingsResponse
 		if err := json.Unmarshal(rw.buf.Bytes(), &resp); err != nil {
 			return nil, fmt.Errorf("embedder: 嵌入响应非法: %w", err)
 		}

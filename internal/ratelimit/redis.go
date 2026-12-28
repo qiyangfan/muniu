@@ -104,6 +104,8 @@ func (b *RedisBackend) AllowRPM(keyID string, rpm int64, now time.Time) (bool, t
 			return b.fallbackRPM.Allow(keyID, rpm)
 		}
 	}
+	// 判定不随客户端断连取消(独立超时 ctx,不用请求级 ctx):限流判定必须完整落账,
+	// 断连中断会把「判过未记」的窗口状态留在共享后端。
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
 	res, err := rpmGCRA.Run(ctx, b.rdb, []string{fmt.Sprintf(rpmKeyFmt, keyID)},
@@ -136,6 +138,7 @@ func (b *RedisBackend) AllowTPM(keyID string, limit int64, now time.Time) bool {
 			return b.fallbackTPM.Allow(keyID, limit, now)
 		}
 	}
+	// 前置判定同理不随客户端断连取消:判定必须读到完整窗口后给出确定结论。
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
 	base := now.Unix()
@@ -160,6 +163,7 @@ func (b *RedisBackend) RecordTPM(keyID string, tokens int64, now time.Time) {
 		b.fallbackTPM.Record(keyID, tokens, now)
 		return
 	}
+	// 记账不随客户端断连取消:token 数必须完整落账(幂等计数),丢失即窗口低估。
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
 	key := fmt.Sprintf(tpmKeyFmt, keyID, now.Unix())
@@ -192,6 +196,7 @@ func (b *RedisBackend) maybeProbe() {
 	if !b.lastProbe.CompareAndSwap(last, now) {
 		return
 	}
+	// 恢复探测与请求生命周期无关(探测的是后端健康而非某次请求),独立短超时 ctx。
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
 	if err := b.rdb.Ping(ctx).Err(); err == nil {

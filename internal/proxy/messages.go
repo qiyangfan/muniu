@@ -59,7 +59,17 @@ func (p *Proxy) HandlerMessages() http.Handler {
 			p.handleChat(sw, r2)
 			return
 		}
-		nw := &messagesNonStreamWriter{ResponseWriter: w, msgID: msgID, model: res.Model}
+		nw := &messagesNonStreamWriter{
+			bufferedNonStreamCore: bufferedNonStreamCore{
+				ResponseWriter: w,
+				rewriteSuccess: func(body []byte) []byte {
+					if rewritten, err := protocol.MessageFromChat(body, msgID, res.Model); err == nil {
+						return rewritten
+					}
+					return body
+				},
+			},
+		}
 		defer nw.flush()
 		p.handleChat(nw, r2)
 	})
@@ -117,20 +127,12 @@ func writeMessagesError(w http.ResponseWriter, status int, typ, msg string) {
 
 type messagesNonStreamWriter struct {
 	bufferedNonStreamCore
-	msgID string
-	model string
 }
 
-// flush 在委托返回后执行：翻译路径 200 成功体改写为 message 对象，直通恒等写无缓冲。
+// flush 在委托返回后执行：翻译路径 200 成功体经 rewriteSuccess 钩子改写为 message 对象
+// (core 通用 flush 单点)，直通恒等写无缓冲。
 func (w *messagesNonStreamWriter) flush() {
-	if w.native || w.status != http.StatusOK {
-		return // 直通已恒等直写，错误信封已在 Write 直写
-	}
-	out := w.body.Bytes()
-	if rewritten, err := protocol.MessageFromChat(out, w.msgID, w.model); err == nil {
-		out = rewritten
-	}
-	_, _ = w.ResponseWriter.Write(out)
+	w.writeSuccessTranslated()
 }
 
 // ---- 流式：骨架承载直通位、分帧泵与首帧不变式；协议差异经 sink 注入，
@@ -150,6 +152,9 @@ func (w *messagesStreamWriter) failedEvent(msg string) []byte { return w.enc.Fai
 
 func (w *messagesStreamWriter) doneEvents() [][]byte { return w.enc.Complete() }
 
+// interrupted 流已开始未收尾的断流兜底(finish 单模板经 sink 注入):合成协议失败事件。
+func (w *messagesStreamWriter) interrupted() []byte { return w.failedEvent(sseAbortMsg) }
+
 // finishClean 无终止标记协议的干净收尾：由 streamFinalizer 在上游 StreamCloseDone 关流时触发，
 // 与 [DONE] 同语义，终态两连发后吞掉后续。
 func (w *messagesStreamWriter) finishClean() {
@@ -161,28 +166,20 @@ func (w *messagesStreamWriter) finishClean() {
 
 // rewriteResidual 流未开始时的 tail 残留处理：管道错误信封改写为 Anthropic error JSON，
 // 解析失败宁原样透传。状态码已由管道 WriteHeader 写出，不可重复，此处仅改写 body 形态。
+// 探测与兜底文案共用 sse 层单源(probeSSEErrorFallback+pipelineFailedMsg)。
 func (w *messagesStreamWriter) rewriteResidual() {
 	if len(w.tail) == 0 {
 		return
 	}
-	var probe struct {
-		Error *struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(bytes.TrimSpace(w.tail), &probe) != nil || probe.Error == nil {
+	msg, errType, ok := probeSSEErrorFallback(string(bytes.TrimSpace(w.tail)), pipelineFailedMsg)
+	if !ok {
 		_, _ = w.ResponseWriter.Write(w.tail)
 		w.tail = nil
 		return
 	}
-	msg := probe.Error.Message
-	if msg == "" {
-		msg = "上游处理失败"
-	}
 	// 管道错误类型映射为 Anthropic 原生类型，词汇表与翻译期 writeMessagesError 一致；
 	// 无对应物的类型维持 api_error 兜底，语义由 HTTP 状态码承载
-	typ := messagesPipelineErrorTypeOf(probe.Error.Type)
+	typ := messagesPipelineErrorTypeOf(errType)
 	// 必须直写底层 ResponseWriter：经 wrapper 会再次进 tail 被丢弃，finish 是最后一步
 	w.Header().Set("Content-Type", "application/json")
 	b, _ := json.Marshal(map[string]any{

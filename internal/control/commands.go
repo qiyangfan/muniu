@@ -44,6 +44,18 @@ const (
 	CommandStatusFailed = store.CommandStatusFailed
 )
 
+// X-01 wire 契约字面量(已冻结,见 contracts/control-plane-wire.v1.yaml 的 AckRequest
+// status enum 与 HANDOFF 开放项/X-01 冻结决议):ack 回执 status 值域,与本地台账词表
+// (CommandStatus*)刻意不同构,翻译关系见 ack。
+const (
+	WireAckSucceeded = "SUCCEEDED"
+	WireAckFailed    = "FAILED"
+)
+
+// ZeroCommandStats 台账状态零值计数三态;值域单源在 store,此处转引供 admin 投影零态,
+// 键集漂移即前端统计丢格。
+func ZeroCommandStats() map[string]int64 { return store.ZeroCommandStats() }
+
 // CommandView 命令台账对外视图（控制台）。
 type CommandView struct {
 	ID                  string          `json:"id"`
@@ -156,6 +168,9 @@ func parseClaimResponse(raw []byte) ([]WireCommand, error) {
 
 // handle 单条命令：先校验后执行；同一命令 ID 命中已终态时不重复执行。
 // claim 后先落 pending 再执行：执行中可见、崩溃后重投可恢复；更新终态失败不回执。
+// 投递语义 at-least-once：锦官领取超时(缺省 300s)×attempts 未达上限即重置 PENDING 重投,
+// action 词表必须保持幂等(cache_purge/topology_reload 均重算型,重复执行零副作用);
+// 迟到期实例回执 409 由 ack 幂等吸收,终态覆盖由 store.ErrCommandNotPending 守卫拦截。
 func (e *CommandExecutor) handle(ctx context.Context, cmd WireCommand) {
 	existing, err := store.GetControlCommand(ctx, e.DB, cmd.ID)
 	switch {
@@ -176,6 +191,10 @@ func (e *CommandExecutor) handle(ctx context.Context, cmd WireCommand) {
 	status, result, errMsg := e.execute(ctx, cmd.Action, cmd.ActionSchemaVersion, cmd.Params)
 	if err := store.UpdateControlCommandResult(ctx, e.DB, cmd.ID, status,
 		ledgerResult(status, result, errMsg), e.nowRFC()); err != nil {
+		if errors.Is(err, store.ErrCommandNotPending) {
+			e.Logger.Warn("运行时命令终态已被其他执行写入,跳过回执", "id", cmd.ID)
+			return
+		}
 		e.Logger.Error("运行时命令台账更新失败,不回执等待重投", "id", cmd.ID, "error_detail", err.Error())
 		return
 	}
@@ -222,12 +241,12 @@ func (e *CommandExecutor) retryAck(ctx context.Context, id, status, result, errM
 
 // ack 回执控制面；X-01 只接受 status/result/error。
 func (e *CommandExecutor) ack(ctx context.Context, id, status, result, errMsg string) error {
-	wireStatus := "FAILED"
+	wireStatus := WireAckFailed
 	if status == CommandStatusAcked {
-		wireStatus = "SUCCEEDED"
+		wireStatus = WireAckSucceeded
 	}
 	body := map[string]any{"status": wireStatus}
-	if wireStatus == "SUCCEEDED" {
+	if wireStatus == WireAckSucceeded {
 		body["result"] = map[string]any{"summary": truncate(result, 2048)}
 	} else {
 		body["error"] = truncate(errMsg, 1024)

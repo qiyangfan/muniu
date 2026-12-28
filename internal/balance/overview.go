@@ -110,7 +110,10 @@ func (s *Service) overviewOf(ctx context.Context, name string, binding ChannelBi
 	if binding.BelowCredits != nil {
 		po.Below = metering.FormatPrice(*binding.BelowCredits)
 	}
-	est, keys := s.observe(ctx, name, now)
+	rows := rowsBy[name]
+	// 快照行用总览单读的分桶传入:估算与评估循环同走 observe 的口径单源语义不变,
+	// 且不再逐渠道重复读库(此前 observe 内部自行读一次,与本处读放大叠加)。
+	est, keys := s.observe(ctx, name, rows, now)
 	po.Currency = est.PrimaryCurrency
 	po.BurnPerDayCredits = est.BurnPerDay
 	po.DaysWithUsage = est.DaysWithUsage
@@ -120,7 +123,6 @@ func (s *Service) overviewOf(ctx context.Context, name string, binding ChannelBi
 		v := metering.FormatPrice(*est.MinEffective)
 		po.MinEffective = &v
 	}
-	rows := rowsBy[name]
 	po.LastCheckedAt = lastCheckedText(rows)
 	rowsByID := make(map[string]store.BalanceSnapshot, len(rows))
 	for _, r := range rows {

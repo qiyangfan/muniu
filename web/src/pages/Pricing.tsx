@@ -1,9 +1,10 @@
 import ImagePricing from "./ImagePricing";
 // 价目管理:在线改价(动态价目,metering.md「动态价目」)——列表/编辑/撤销覆盖。
 // 价目为运营态数据:改价即时生效零重启;静态配置价的行经编辑即建 DB 覆盖。
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
 import { Plus, X } from "lucide-react";
 import { errorMessage } from "../lib/utils";
+import { useApiQuery, useManaged } from "../lib/use-api-query";
 import { api, type PricingEntry } from "../lib/api";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
@@ -82,32 +83,19 @@ function rowsToWindows(rows: WinRow[]): { windows: PricingEntry["time_windows"];
 }
 
 export default function Pricing() {
-  const [entries, setEntries] = useState<PricingEntry[]>([]);
+  // 列表读取走 useApiQuery 单源:loaded/加载错误由 hook 承载,页面不再自造状态机。
+  const fetchList = useCallback(() => api.listPricing().then((r) => r.pricing), []);
+  const list = useApiQuery(fetchList);
+  const entries = list.data ?? [];
+  // err 只承载保存/撤销等操作与表单校验错误;列表加载错误归 list.err,两条车道不混写。
   const [err, setErr] = useState("");
   const [editing, setEditing] = useState<string | null>(null); // 正在编辑的 alias(null=列表态)
   const [form, setForm] = useState<PricingEntry>(EMPTY);
   const [winRows, setWinRows] = useState<WinRow[]>([]);
   const [busy, setBusy] = useState(false); // 保存防重复
   const [removeTarget, setRemoveTarget] = useState<string | null>(null);
-  const [managed, setManaged] = useState(false);
-
-  const refresh = useCallback(() => {
-    api
-      .listPricing()
-      .then((r) => {
-        setEntries(r.pricing);
-        setErr("");
-      })
-      .catch((e) => setErr(errorMessage(e)));
-  }, []);
-  useEffect(refresh, [refresh]);
-  // managed 下共享控制只读：隐藏本地写入口，服务端仍兜底拒绝。
-  useEffect(() => {
-    api
-      .runtimeStatus()
-      .then((s) => setManaged(s.mode === "managed"))
-      .catch(() => setManaged(false));
-  }, []);
+  // managed 判定单源走 useManaged(只认 managed 布尔字段,禁比 mode)。
+  const managed = useManaged();
 
   const startEdit = (e: PricingEntry) => {
     setEditing(e.alias ?? "");
@@ -144,9 +132,9 @@ export default function Pricing() {
       });
       setEditing(null);
       setErr("");
-      refresh();
+      list.reload();
     } catch (e2) {
-      setErr((e2 as Error).message);
+      setErr(errorMessage(e2));
     } finally {
       setBusy(false);
     }
@@ -156,9 +144,9 @@ export default function Pricing() {
     try {
       await api.deletePricing(alias);
       setErr("");
-      refresh();
+      list.reload();
     } catch (e2) {
-      setErr((e2 as Error).message);
+      setErr(errorMessage(e2));
     }
   };
 
@@ -484,6 +472,7 @@ export default function Pricing() {
   return (
     <div className="space-y-4">
       {err && <ErrorAlert text={`错误:${err}`} />}
+      {list.err && <ErrorAlert text={`加载失败:${list.err}`} />}
       {managed && <NoticeBanner>managed 模式下价目由锦官统一下发，本地价目只读。</NoticeBanner>}
       {!managed && (
         <div className="flex sm:justify-end">
@@ -492,7 +481,14 @@ export default function Pricing() {
           </Button>
         </div>
       )}
-      <DataList columns={columns} rows={entries} rowKey={(p) => p.alias ?? ""} empty="暂无价目" />
+      {/* loading 必须显式传递:加载完成前禁闪「暂无价目」空态(与 Providers 页同一纪律)。 */}
+      <DataList
+        columns={columns}
+        rows={entries}
+        rowKey={(p) => p.alias ?? ""}
+        empty="暂无价目"
+        loading={!list.loaded}
+      />
 
       <ImagePricing readOnly={managed} />
       <AlertDialog

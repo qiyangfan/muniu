@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/solvela/muniu/internal/obskit"
 )
 
 type miniMaxQuerier struct {
@@ -61,7 +63,7 @@ type miniMaxResp struct {
 // Token Plan 响应 schema 未完整公开;base_resp 缺省时仍由 model_remains 窗口校验有效性。
 func miniMaxStatusError(resp miniMaxResp) error {
 	if resp.BaseResp.StatusCode != nil && *resp.BaseResp.StatusCode != 0 {
-		return qerr(ClassUpstream, "quota: minimax 业务错误 %d(%s)",
+		return obskit.NewError(obskit.ClassUpstream, "quota: minimax 业务错误 %d(%s)",
 			*resp.BaseResp.StatusCode, resp.BaseResp.StatusMsg)
 	}
 	return nil
@@ -109,7 +111,7 @@ func miniMaxMs(ms int64) time.Time {
 
 func miniMaxQueryEndpoint(ctx context.Context, client *http.Client, endpoint, key string) ([]Window, error) {
 	var body miniMaxResp
-	if err := fetchJSON(ctx, client, endpoint, key, "bearer", &body); err != nil {
+	if err := obskit.FetchJSON(ctx, client, endpoint, key, "bearer", "quota", &body); err != nil {
 		return nil, err
 	}
 	if err := miniMaxStatusError(body); err != nil {
@@ -117,7 +119,7 @@ func miniMaxQueryEndpoint(ctx context.Context, client *http.Client, endpoint, ke
 	}
 	out := miniMaxWindows(body.ModelRemains)
 	if len(out) == 0 {
-		return nil, qerr(ClassParse, "quota: minimax 无可解析窗口")
+		return nil, obskit.NewError(obskit.ClassParse, "quota: minimax 无可解析窗口")
 	}
 	return out, nil
 }
@@ -126,12 +128,12 @@ func miniMaxCanFallback(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	var queryErr *QueryError
-	if !errors.As(err, &queryErr) {
+	var oe *obskit.Error
+	if !errors.As(err, &oe) {
 		return false
 	}
-	switch queryErr.Class {
-	case ClassParse, ClassNetwork, ClassHTTP, ClassTimeout:
+	switch oe.Class {
+	case obskit.ClassParse, obskit.ClassNetwork, obskit.ClassHTTP, obskit.ClassTimeout:
 		return true
 	default:
 		return false

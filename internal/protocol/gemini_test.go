@@ -118,6 +118,31 @@ func TestTranslateGeminiRequest_拒绝清单(t *testing.T) {
 	}
 }
 
+// TestTranslateGeminiRequest_thought部件丢弃 请求侧 thought 部件按映射表契约丢弃
+// (签名回传语义不成立),不并正文避免多计 token 与污染多轮上下文。
+// 突变自检:移除 geminiPartsToChat 的 !p.Thought 守卫,本用例显红。
+func TestTranslateGeminiRequest_thought部件丢弃(t *testing.T) {
+	req, err := TranslateGeminiRequest("m", []byte(
+		`{"contents":[{"role":"model","parts":[{"text":"想了一半","thought":true}]},
+		  {"role":"user","parts":[{"text":"继续"}]}]}`), false)
+	if err != nil {
+		t.Fatalf("含 thought 部件的请求应正常翻译: %v", err)
+	}
+	raw := string(req.Raw)
+	if strings.Contains(raw, "想了一半") {
+		t.Fatalf("thought 部件不得进入 canonical 正文: %s", raw)
+	}
+	if !strings.Contains(raw, `"content":"继续"`) {
+		t.Fatalf("非 thought 文本必须保留: %s", raw)
+	}
+	// 纯 thought 部件的 content 丢弃后无消息产出;仅剩空 messages 时由
+	// ParseChatRequest 拒绝为非法请求(ErrInvalidRequest,Fatal 通道,恒 400)
+	if _, err := TranslateGeminiRequest("m", []byte(
+		`{"contents":[{"role":"user","parts":[{"text":"只有思考","thought":true}]}]}`), false); err == nil {
+		t.Fatal("仅 thought 部件的请求应拒绝(无正文消息)")
+	}
+}
+
 // TestGenerateContentResponseFromChat_非流式反向映射 语料响应域逐格与 chat→gemini 固定映射。
 func TestGenerateContentResponseFromChat_非流式反向映射(t *testing.T) {
 	chat := []byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":"今天晴天"},"finish_reason":"stop"}],"usage":{"prompt_tokens":13,"completion_tokens":5,"cached_tokens":3,"reasoning_tokens":2}}`)

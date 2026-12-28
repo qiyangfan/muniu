@@ -51,9 +51,6 @@ type Rule struct {
 	CliffKeyID      string // RuleKindCliff:归属 key
 }
 
-// IsTier 兼容判别(档位规则分支)。
-func (r Rule) IsTier() bool { return r.Kind == RuleKindTier }
-
 // RuleBelow 构造绝对阈值规则。
 func RuleBelow(below int64) Rule {
 	return Rule{Key: RuleKeyBelow, Kind: RuleKindBelow, BelowCredits: &below}
@@ -179,14 +176,17 @@ func Evaluate(in EvaluateInput) (map[string]RuleState, []Firing) {
 // evalRule 单规则推进;nil = 本轮不发射(状态保持或静默解除)。
 func evalRule(in EvaluateInput, r Rule, st RuleState) (RuleState, *Firing) {
 	switch r.Kind {
+	case RuleKindBelow:
+		return evalBelow(in, r, st)
+	case RuleKindTier:
+		return evalTier(in, r, st)
 	case RuleKindBurnSpike:
 		return evalBurnSpike(in, r, st)
 	case RuleKindCliff:
 		return evalCliff(in, r, st)
-	default: // below 与 tier 判定不变
-		if r.IsTier() {
-			return evalTier(in, r, st)
-		}
+	default:
+		// Kind 由 RulesFor 构造,值域内恒可达;值域外(防御)沿旧 IsTier 双轨的
+		// 非档位分支兜底按绝对阈值处理。
 		return evalBelow(in, r, st)
 	}
 }

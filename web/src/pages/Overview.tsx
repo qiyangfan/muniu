@@ -20,23 +20,41 @@ export default function Overview() {
   const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
+    // 三路读取各自 cancelled 守卫:卸载/StrictMode 双挂载后不回写状态。
+    let cancelled = false;
     api
       .usage({ group_by: "day" })
-      .then((r) => setPoints(r.points))
-      .catch((e) => setErr(errorMessage(e)))
-      .finally(() => setLoaded(true));
+      .then((r) => {
+        if (!cancelled) setPoints(r.points);
+      })
+      .catch((e) => {
+        if (!cancelled) setErr(errorMessage(e));
+      })
+      .finally(() => {
+        if (!cancelled) setLoaded(true);
+      });
     api
       .cacheStats()
-      .then(setStats)
-      .catch(() => setStats(null));
+      .then((s) => {
+        if (!cancelled) setStats(s);
+      })
+      .catch(() => {
+        if (!cancelled) setStats(null);
+      });
     // 投递状态加载失败静默降级(横幅是辅助面,不为它挡总览)
     api
       .alertDeliveryStatus()
-      .then(setDelivery)
-      .catch(() => setDelivery(null));
+      .then((s) => {
+        if (!cancelled) setDelivery(s);
+      })
+      .catch(() => {
+        if (!cancelled) setDelivery(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  if (err) return <ErrorAlert text={`错误:${err}`} />;
   return (
     <div className="space-y-4">
       {/* 通道挂了不能再用通道自报:投递失败只在此落库可见,恢复后自动消失 */}
@@ -63,8 +81,11 @@ export default function Overview() {
           <CardDescription>请求数与成本;成本 1 credit = 十亿分之一本币</CardDescription>
         </CardHeader>
         <CardContent>
-          {/* 空数据时图表不显示坐标轴，使用明确的空状态提示。 */}
-          {!loaded ? (
+          {/* usage 失败只作废图表区(对齐 Runtime 页口径:整页报废仅当主数据全缺):
+              StatCard 行与投递横幅照常,通道故障自报的唯一可见点不因用量接口失败而消失。 */}
+          {err ? (
+            <ErrorAlert text={`按日用量加载失败:${err}`} />
+          ) : !loaded ? (
             <Skeleton className="h-48 w-full sm:h-64" />
           ) : points.length === 0 ? (
             <EmptyState>暂无用量数据</EmptyState>

@@ -1,14 +1,14 @@
 // Package oidc 是木牛 console 的 OIDC RP 客户端:授权码 + PKCE(S256,与 internal/oauth
 // 同一范式)、state/nonce 单次、JWKS 验签与 iss/aud/nonce/时效校验。仅用 stdlib,
 // 不引第三方 OIDC 库(依赖白名单制);端点为发现文档驱动,权威不可达时整体失败,
-// 由调用方保证本地 break-glass 轨不受影响。
+// 由调用方保证本地 break-glass 轨不受影响。JWKS 拉取与公钥构造走 internal/jwks
+// 公共层(PolicyRSAOrEC),本包只保留缓存与验签语义。
 package oidc
 
 import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -25,6 +25,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/solvela/muniu/internal/jwks"
 )
 
 // Config RP 声明;Issuer/ClientID/RedirectURL 必填,ClientSecret 空 = 公开客户端(PKCE)。
@@ -687,7 +689,7 @@ func (rp *RelyingParty) jwks(ctx context.Context, jwksURL string, force bool) ([
 	}
 	rp.mu.Unlock()
 
-	raw, err := rp.getJSON(ctx, jwksURL)
+	raw, err := jwks.Fetch(ctx, rp.hc, jwksURL)
 	if err != nil {
 		return nil, fmt.Errorf("oidc: 拉取 JWKS: %w", err)
 	}
@@ -701,101 +703,24 @@ func (rp *RelyingParty) jwks(ctx context.Context, jwksURL string, force bool) ([
 	return keys, nil
 }
 
-// jwkEntry JWKS 单键条目;解码失败不是安全事件,由 publicKey 跳过。
-type jwkEntry struct {
-	Kty string `json:"kty"`
-	Kid string `json:"kid"`
-	Alg string `json:"alg"`
-	Use string `json:"use"`
-	N   string `json:"n"`
-	E   string `json:"e"`
-	Crv string `json:"crv"`
-	X   string `json:"x"`
-	Y   string `json:"y"`
-}
-
-// parseJWKS 解析 RSA 与 EC(P-256/384/521)公钥;其余 kty 跳过。
+// parseJWKS 解析 RSA 与 EC(P-256/384/521)公钥,其余 kty 或构造失败条目静默跳过
+// (解码失败不是安全事件,候选集缺失只会导致验签不通过);use 声明非 sig 的条目跳过。
+// 拉取与公钥构造走 jwks 公共层,此处保留联邦侧宽松语义(跳过坏条目而非整包拒绝)。
 func parseJWKS(raw []byte) []jwkKey {
-	var set struct {
-		Keys []jwkEntry `json:"keys"`
-	}
-	if err := json.Unmarshal(raw, &set); err != nil {
+	doc, err := jwks.ParseDocument(raw)
+	if err != nil {
 		return nil
 	}
 	var out []jwkKey
-	for _, k := range set.Keys {
+	for _, k := range doc.Keys {
 		if k.Use != "" && k.Use != "sig" {
 			continue
 		}
-		if pub, ok := k.publicKey(); ok {
+		if pub, ok := jwks.PublicKey(k, jwks.PolicyRSAOrEC()); ok {
 			out = append(out, jwkKey{kid: k.Kid, alg: k.Alg, key: pub})
 		}
 	}
 	return out
-}
-
-func (k jwkEntry) publicKey() (crypto.PublicKey, bool) {
-	switch k.Kty {
-	case "RSA":
-		return k.rsaPublicKey()
-	case "EC":
-		return k.ecPublicKey()
-	}
-	return nil, false
-}
-
-func (k jwkEntry) rsaPublicKey() (crypto.PublicKey, bool) {
-	nb, err1 := base64.RawURLEncoding.DecodeString(k.N)
-	eb, err2 := base64.RawURLEncoding.DecodeString(k.E)
-	if err1 != nil || err2 != nil || len(nb) == 0 || len(eb) == 0 {
-		return nil, false
-	}
-	return &rsa.PublicKey{N: new(big.Int).SetBytes(nb), E: int(new(big.Int).SetBytes(eb).Int64())}, true
-}
-
-// ecPublicKey 坐标左补齐成未压缩点后经 stdlib 构造(Go 1.27 裸坐标构造已弃用)。
-func (k jwkEntry) ecPublicKey() (crypto.PublicKey, bool) {
-	curve := ecCurve(k.Crv)
-	if curve == nil {
-		return nil, false
-	}
-	xb, err1 := base64.RawURLEncoding.DecodeString(k.X)
-	yb, err2 := base64.RawURLEncoding.DecodeString(k.Y)
-	if err1 != nil || err2 != nil {
-		return nil, false
-	}
-	size := (curve.Params().BitSize + 7) / 8
-	if len(xb) > size || len(yb) > size {
-		return nil, false
-	}
-	buf := make([]byte, 0, 1+2*size)
-	buf = append(buf, 4)
-	buf = appendLeftPadded(buf, xb, size)
-	buf = appendLeftPadded(buf, yb, size)
-	pub, err := ecdsa.ParseUncompressedPublicKey(curve, buf)
-	if err != nil {
-		return nil, false
-	}
-	return pub, true
-}
-
-func appendLeftPadded(dst, src []byte, size int) []byte {
-	for i := size - len(src); i > 0; i-- {
-		dst = append(dst, 0)
-	}
-	return append(dst, src...)
-}
-
-func ecCurve(crv string) elliptic.Curve {
-	switch crv {
-	case "P-256":
-		return elliptic.P256()
-	case "P-384":
-		return elliptic.P384()
-	case "P-521":
-		return elliptic.P521()
-	}
-	return nil
 }
 
 func algMatchesKey(alg string, key crypto.PublicKey) bool {

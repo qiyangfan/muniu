@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite" // 纯 Go SQLite 驱动，CGO_ENABLED=0 可用。
+	"modernc.org/sqlite" // 纯 Go SQLite 驱动，CGO_ENABLED=0 可用；具名引入供约束冲突结果码判定。
 )
 
 //go:embed migrations/*.sql
@@ -96,9 +96,6 @@ func appliedMigrations(ctx context.Context, db *sql.DB) (map[int64]bool, error) 
 			return nil, fmt.Errorf("store: 扫迁移账: %w", err)
 		}
 		applied[v] = true
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("store: 遍历迁移账: %w", err)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: 遍历迁移账: %w", err)
@@ -217,6 +214,25 @@ func MarshalAllowlist(allowed []string) any {
 // ErrNotFound 查无此行的哨兵错误，调用方以 errors.Is 判定。
 var ErrNotFound = errors.New("store: 未找到")
 
+// SQLite 约束冲突扩展结果码(SQLite 公开 ABI,见 sqlite.org/rescode.html):
+// 1555 = SQLITE_CONSTRAINT_PRIMARYKEY,2067 = SQLITE_CONSTRAINT_UNIQUE。
+// 不引 modernc.org/sqlite/lib 常量:该包是生成代码体量庞大,依赖面只保留驱动入口本身。
+const (
+	sqliteConstraintPrimaryKey = 1555
+	sqliteConstraintUnique     = 2067
+)
+
+// isUniqueViolation 唯一键/主键冲突分类器:errors.As 到驱动错误按扩展结果码判定,
+// 禁止字符串比对(错误文案非契约,且 admin/oauth 两处文案曾漂移)。已实测 v1.64.0
+// 驱动经 sqlite3_step 直接返回扩展码;CHECK/NOT NULL(1299 等)不命中,不得伪装为「已存在」。
+func isUniqueViolation(err error) bool {
+	var se *sqlite.Error
+	if !errors.As(err, &se) {
+		return false
+	}
+	return se.Code() == sqliteConstraintUnique || se.Code() == sqliteConstraintPrimaryKey
+}
+
 // TenantIDByName 按租户名取 id，签发与管理命令解析 --tenant 用。
 func TenantIDByName(ctx context.Context, db *sql.DB, name string) (string, error) {
 	var id string
@@ -241,6 +257,44 @@ func TenantStatusByName(ctx context.Context, db *sql.DB, name string) (string, e
 		return "", fmt.Errorf("store: 查租户状态: %w", err)
 	}
 	return status, nil
+}
+
+// TenantSemanticCacheEnabled 读租户语义缓存开关;租户行不存在归 ErrNotFound,
+// 查询故障按错误返回,失败关闭(视作关闭)的兜底决策归调用方。
+func TenantSemanticCacheEnabled(ctx context.Context, db *sql.DB, tenantID string) (bool, error) {
+	var en int64
+	err := db.QueryRowContext(ctx, `SELECT semantic_cache_enabled FROM tenants WHERE id = ?`, tenantID).Scan(&en)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrNotFound
+	}
+	if err != nil {
+		return false, fmt.Errorf("store: 查租户语义缓存开关: %w", err)
+	}
+	return en == 1, nil
+}
+
+// ProjectionCounts 服务只读投影的域计数(锦官投影 API 展示),四表单查一次取全。
+type ProjectionCounts struct {
+	Tenants       int64 // 租户全量(含禁用行)
+	ActiveAPIKeys int64 // active 状态的 api_keys
+	OAuthAccounts int64 // oauth_accounts 全量
+	CacheEntries  int64 // semantic_cache 全量
+}
+
+// ServiceProjectionCounts 四表计数单查,替代散落 cmd 的裸 COUNT 拼接;
+// 查询故障按错误返回,不吞错。
+func ServiceProjectionCounts(ctx context.Context, db *sql.DB) (ProjectionCounts, error) {
+	var c ProjectionCounts
+	err := db.QueryRowContext(ctx, `SELECT
+		(SELECT COUNT(*) FROM tenants),
+		(SELECT COUNT(*) FROM api_keys WHERE status=?),
+		(SELECT COUNT(*) FROM oauth_accounts),
+		(SELECT COUNT(*) FROM semantic_cache)`, StatusActive).
+		Scan(&c.Tenants, &c.ActiveAPIKeys, &c.OAuthAccounts, &c.CacheEntries)
+	if err != nil {
+		return ProjectionCounts{}, fmt.Errorf("store: 服务投影计数: %w", err)
+	}
+	return c, nil
 }
 
 // GetAPIKeyByHash 按 sha256 hex 查 key；吊销行也返回，启用与否由调用方按 Status/TenantStatus 判定。

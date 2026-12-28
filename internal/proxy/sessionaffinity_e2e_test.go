@@ -108,7 +108,7 @@ func TestSessionAffinity_端到端粘住让位失败即清(t *testing.T) {
 	if code := postSticky(t, ts.URL, "s1"); code != 200 {
 		t.Fatalf("拍1 状态码 %d", code)
 	}
-	if prov, _, st := p.cacheAffinity.lookup(sid, "", time.Now()); st != "hit" || prov != "pa" {
+	if prov, _, st := p.cacheAffinity.lookup(sid, "", time.Now()); st != affinityHit || prov != "pa" {
 		t.Fatalf("拍1 应粘 pa: %s %s", prov, st)
 	}
 
@@ -118,7 +118,7 @@ func TestSessionAffinity_端到端粘住让位失败即清(t *testing.T) {
 	if code := postSticky(t, ts.URL, "s1"); code != 200 {
 		t.Fatalf("拍2 状态码 %d", code)
 	}
-	if prov, _, st := p.cacheAffinity.lookup(sid, "", time.Now()); st != "hit" || prov != "pa" {
+	if prov, _, st := p.cacheAffinity.lookup(sid, "", time.Now()); st != affinityHit || prov != "pa" {
 		t.Fatalf("冷却让位不得清条/改写(保留语义): %s %s", prov, st)
 	}
 
@@ -138,7 +138,7 @@ func TestSessionAffinity_端到端粘住让位失败即清(t *testing.T) {
 	if code := postSticky(t, ts.URL, "s1"); code != 200 {
 		t.Fatalf("拍4 状态码 %d", code)
 	}
-	if _, _, st := p.cacheAffinity.lookup(sid, "", time.Now()); st != "miss" {
+	if _, _, st := p.cacheAffinity.lookup(sid, "", time.Now()); st != affinityMiss {
 		t.Fatalf("stick 失败必须清条: %s", st)
 	}
 
@@ -165,7 +165,7 @@ func TestSessionAffinity_零证据不建粘(t *testing.T) {
 	if code := postSticky(t, ts.URL, "z1"); code != 200 {
 		t.Fatalf("状态码 %d", code)
 	}
-	if _, _, st := p.cacheAffinity.lookup("h::z1", "", time.Now()); st != "miss" {
+	if _, _, st := p.cacheAffinity.lookup("h::z1", "", time.Now()); st != affinityMiss {
 		t.Fatalf("零缓存证据不得建粘: %s", st)
 	}
 }

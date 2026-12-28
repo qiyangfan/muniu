@@ -1,5 +1,10 @@
 # 复制为 muniu.yaml 后按需修改。静态拓扑和价目存于本文件，租户、密钥和用量存于 SQLite。
 # 密钥只引用环境变量，不在配置或数据库中保存明文。
+#
+# 运行时环境变量（优先级均高于本文件）：
+#   MUNIU_CONFIG       配置文件路径（缺省 ./muniu.yaml；-c 显式参数最高，其次本变量）
+#   MUNIU_ADDR         覆盖 server.addr 监听地址
+#   MUNIU_ADMIN_TOKEN  管理面共享令牌轨（/admin/v1 管理 API 与 GET /metrics 门禁）
 
 server:
   addr: ":8787"
@@ -93,6 +98,7 @@ metering:
 # admin_oidc:
 #   issuer: "http://127.0.0.1:8080/realms/longzhong"
 #   client_id: "muniu-admin"
+#   client_secret: "<MUNIU_ADMIN_OIDC_CLIENT_SECRET>"   # 机密性客户端才需要;YAML 只存环境变量引用名(经变量展开注入),明文不落配置
 #   redirect_url: "http://127.0.0.1:8787/admin/v1/auth/oidc/callback"
 #   post_logout_redirect_url: "http://127.0.0.1:8787/console/"
 #
@@ -341,4 +347,5 @@ pricing:
 #     default: "0.35"
 #     tiers:
 #       "1024x1024|standard": "0.30"
-# 管理面支持本地管理员会话或 MUNIU_ADMIN_TOKEN。管理员凭据以 argon2id PHC 哈希存入 SQLite。
+# 管理面身份:Keycloak OIDC 联邦(admin_oidc,人员登录)与共享令牌 MUNIU_ADMIN_TOKEN
+# (CLI/脚本运维轨)二轨并存;本地账密轨已删除,检测到含本地账密行的旧库启动即拒绝。

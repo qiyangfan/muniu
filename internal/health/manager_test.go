@@ -281,3 +281,24 @@ func TestManager_半开并发名额(t *testing.T) {
 	}
 	m.TrialRelease("p")
 }
+
+// TestClose_双调幂等 Close 必须幂等:此前直接 close(m.stop),双调(正常关停与超时
+// 兜底路径并发触发)会对已关闭通道二次 close panic;形态对齐 balance Service 的 stopOnce。
+func TestClose_双调幂等(t *testing.T) {
+	m := NewManager(context.Background(), Options{
+		Interval: 20 * time.Millisecond, Timeout: time.Second,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	m.Start()
+	m.Close() // 首调:触发关停并等待循环退出
+	done := make(chan struct{})
+	go func() {
+		m.Close() // 二调:不得 panic,且 done 已闭立即返回
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("二次 Close 未在预算内返回")
+	}
+}

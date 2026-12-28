@@ -1,6 +1,6 @@
-// 动态价目合并测试：YAML 兜底加 DB 覆盖，DB 行覆盖同别名、新别名追加、
+// 价目装配域测试：YAML 兜底加 DB 覆盖，DB 行覆盖同别名、新别名追加、
 // 撤销覆盖回落 YAML、非法 DB 行拒绝重建，脏数据不静默进热路径。
-package main
+package metering
 
 import (
 	"context"
@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/solvela/muniu/internal/metering"
 	"github.com/solvela/muniu/internal/store"
 )
 
@@ -19,16 +18,16 @@ func TestBuildPricingTables_合并语义(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 
-	static := map[string]staticPricing{
+	static := map[string]StaticPricing{
 		"alias-a": {
-			def:   metering.Pricing{Currency: "CNY", InputCreditsPerM: 2_000_000, VisionInputCreditsPerM: 4_000_000, OutputCreditsPerM: 8_000_000},
-			zone:  time.UTC,
-			specs: []metering.WindowSpec{{StartMin: 0, EndMin: 1440, BasisPoints: 5000}},
+			Def:   Pricing{Currency: "CNY", InputCreditsPerM: 2_000_000, VisionInputCreditsPerM: 4_000_000, OutputCreditsPerM: 8_000_000},
+			Zone:  time.UTC,
+			Specs: []WindowSpec{{StartMin: 0, EndMin: 1440, BasisPoints: 5000}},
 		},
 	}
 
 	// 1) 无 DB 行：纯 YAML 兜底，含倍率窗。
-	tables, err := buildPricingTables(context.Background(), db, static, "CNY", 0)
+	tables, err := BuildPricingTables(context.Background(), db, static, "CNY", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +48,7 @@ func TestBuildPricingTables_合并语义(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	tables, err = buildPricingTables(context.Background(), db, static, "CNY", 0)
+	tables, err = BuildPricingTables(context.Background(), db, static, "CNY", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +63,7 @@ func TestBuildPricingTables_合并语义(t *testing.T) {
 	if _, err := store.DeletePricing(context.Background(), db, "alias-a"); err != nil {
 		t.Fatal(err)
 	}
-	tables, err = buildPricingTables(context.Background(), db, static, "CNY", 0)
+	tables, err = BuildPricingTables(context.Background(), db, static, "CNY", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +79,7 @@ func TestBuildPricingTables_合并语义(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := buildPricingTables(context.Background(), db, static, "CNY", 0); err == nil {
+	if _, err := BuildPricingTables(context.Background(), db, static, "CNY", 0); err == nil {
 		t.Fatal("非法 DB 行必须使重建失败")
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/solvela/muniu/internal/adapter"
+	"github.com/solvela/muniu/internal/auth"
 	"github.com/solvela/muniu/internal/config"
 	"github.com/solvela/muniu/internal/keypool"
 	"github.com/solvela/muniu/internal/plugin"
@@ -335,5 +336,82 @@ func BenchmarkPluginHook_空注册表(b *testing.B) {
 		}
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
+	}
+}
+
+// ---- M1 收敛回归:chat 插件改写 model 经公共链重路由 ----
+// chat 侧插件链收敛进 parsedModelHook 公共链后的行为护栏:改写产物重解析→按最终别名
+// 重路由→白名单复核→留痕,断言形态对齐 images_plugin_rewrite_test.go。
+
+// TestPluginHook_Chat改写model重路由成功 插件把请求改写到已路由且白名单内的新别名:
+// 重路由生效(上游别名取新候选),留痕头在出站前已写。
+func TestPluginHook_Chat改写model重路由成功(t *testing.T) {
+	up := testkit.StartJSONUpstream(t, 200, `{"id":"x","choices":[]}`)
+	reg := manualRegistry(t, "chat-model-rewrite", testkit.FixtureModifyModel, 200)
+	adreg := adapter.NewRegistry()
+	adreg.Register("fake", adapter.NewOpenAI(up.URL(), "sk-fake"))
+	p := New(Config{
+		Registry: adreg,
+		// 两个别名同上游模型:改写落 alias-b 即证明重路由按产物别名发生
+		Routes: map[string][]config.Candidate{
+			"alias-a": {{Provider: "fake", Model: "up-a", Priority: 0}},
+			"alias-b": {{Provider: "fake", Model: "up-b", Priority: 0}},
+		},
+		Timeouts: defTimeouts(),
+		Pools: map[string]*keypool.Pool{
+			"fake": keypool.NewPool([]keypool.KeyInput{{ID: "K", Value: "sk-test", Weight: 1}}),
+		},
+		Plugins: reg,
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(chatBody))
+	r = r.WithContext(auth.WithKeyInfo(r.Context(), &auth.KeyInfo{AllowedModels: []string{"alias-a", "alias-b"}}))
+	w := httptest.NewRecorder()
+	p.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("重路由到白名单内 alias-b 应 200,实际 %d: %s", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get(PluginModifiedHeader); got != "chat-model-rewrite" {
+		t.Fatalf("改写留痕头不符: %q", got)
+	}
+	if got := string(up.LastBody()); !strings.Contains(got, `"model":"up-b"`) {
+		t.Fatalf("上游应收到 alias-b 候选的上游模型 up-b,实际: %s", got)
+	}
+}
+
+// TestPluginHook_Chat改写model白名单外拦截 插件把请求改写到白名单外别名:出站前 403,
+// 上游零调用且 403 不得携带留痕头(改写未生效,避免歧义)。
+func TestPluginHook_Chat改写model白名单外拦截(t *testing.T) {
+	up := testkit.StartJSONUpstream(t, 200, `{"id":"x","choices":[]}`)
+	reg := manualRegistry(t, "chat-model-rewrite-deny", testkit.FixtureModifyModel, 200)
+	adreg := adapter.NewRegistry()
+	adreg.Register("fake", adapter.NewOpenAI(up.URL(), "sk-fake"))
+	p := New(Config{
+		Registry: adreg,
+		Routes: map[string][]config.Candidate{
+			"alias-a": {{Provider: "fake", Model: "up-a", Priority: 0}},
+			"alias-b": {{Provider: "fake", Model: "up-a", Priority: 0}},
+		},
+		Pools: map[string]*keypool.Pool{
+			"fake": keypool.NewPool([]keypool.KeyInput{{ID: "K", Value: "sk-test", Weight: 1}}),
+		},
+		Plugins:  reg,
+		Timeouts: Timeouts{Dial: time.Second, FirstToken: time.Second},
+	})
+	r := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(chatBody))
+	r = r.WithContext(auth.WithKeyInfo(r.Context(), &auth.KeyInfo{AllowedModels: []string{"alias-a"}}))
+	w := httptest.NewRecorder()
+	p.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "model_not_allowed") {
+		t.Fatalf("插件改写到白名单外 alias-b 必须在出站前拦截: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if got := up.RequestCount(); got != 0 {
+		t.Fatalf("被拒请求不得出站,上游收到 %d 次", got)
+	}
+	// 留痕头契约:改写产物被白名单拒绝的 403 不得携带 X-Muniu-Plugin。
+	if w.Header().Get(PluginModifiedHeader) != "" {
+		t.Fatalf("被拒响应不得携带留痕头: %s", w.Header().Get(PluginModifiedHeader))
 	}
 }

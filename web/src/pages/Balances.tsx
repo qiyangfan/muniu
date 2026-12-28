@@ -186,7 +186,7 @@ export default function Balances() {
       // 查询是异步的:短延迟后重取,错过也无损(下个评估周期兜底)。
       setRefreshTick((n) => n + 1);
     } catch (e) {
-      setActionErr(e instanceof Error ? e.message : "刷新失败");
+      setActionErr(errorMessage(e));
     }
   };
 

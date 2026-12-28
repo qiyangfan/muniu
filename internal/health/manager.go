@@ -73,7 +73,10 @@ type Manager struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	stop   chan struct{}
-	done   chan struct{}
+	// stopOnce Close 幂等护栏:双调 Close(正常关停 + 超时兜底路径并发触发)不得对
+	// 已关闭的 stop 通道二次 close(panic);形态对齐 balance Service。
+	stopOnce sync.Once
+	done     chan struct{}
 
 	mu       sync.Mutex
 	channels map[string]*channelState // 渠道名 → 聚合运行态(键空间:渠道名)
@@ -85,15 +88,15 @@ type Manager struct {
 // 四者生命周期同源于渠道名键空间,GC 一次 delete 全清,不再留幽灵字段。
 type channelState struct {
 	st       *ProviderState
-	passive  *RingWindow // 渠道被动失败率窗口(首次被动信号惰性创建)
-	probeIdx int         // 探针取样轮换下标
-	trial    int         // 半开期在途试探数
+	passive  *fixedWindow // 渠道被动失败率窗口(首次被动信号惰性创建)
+	probeIdx int          // 探针取样轮换下标
+	trial    int          // 半开期在途试探数
 }
 
 // aliasState 单别名换道率运行态:窗口 + switch_rate_exceeded 触发态(单次发射/回落解除);
 // lastActive 供 GC 按信号新鲜度清理热替换移除的别名。
 type aliasState struct {
-	win        *RingWindow
+	win        *fixedWindow
 	firing     bool
 	lastActive time.Time
 }
@@ -153,10 +156,12 @@ func positiveInt64(v, def int64) int64 {
 // Start 启动探针循环(启动即首轮,不等首个间隔)。
 func (m *Manager) Start() { go m.loop() }
 
-// Close 优雅停止。
+// Close 优雅停止;幂等,可安全双调(等待循环退出与超时兜底语义同 balance Service)。
 func (m *Manager) Close() {
-	close(m.stop)
-	m.cancel()
+	m.stopOnce.Do(func() {
+		close(m.stop)
+		m.cancel()
+	})
 	select {
 	case <-m.done:
 	case <-time.After(m.opts.Timeout + 2*time.Second):
@@ -325,7 +330,7 @@ func (m *Manager) aliasAdd(alias string, total, hit int) {
 	m.mu.Lock()
 	as, ok := m.aliases[alias]
 	if !ok {
-		as = &aliasState{win: NewRingWindow(m.opts.SwitchWindow, m.opts.SwitchMinSamples, m.opts.SwitchRateMilli)}
+		as = &aliasState{win: newFixedWindow(m.opts.SwitchWindow, m.opts.SwitchMinSamples, m.opts.SwitchRateMilli)}
 		m.aliases[alias] = as
 	}
 	as.lastActive = now
@@ -355,7 +360,7 @@ func (m *Manager) ProviderTraffic(name string, failed bool) {
 	m.mu.Lock()
 	cs := m.channelOf(name)
 	if cs.passive == nil {
-		cs.passive = NewRingWindow(m.opts.PassiveWindow, m.opts.PassiveMinSamples, m.opts.PassiveRateMilli)
+		cs.passive = newFixedWindow(m.opts.PassiveWindow, m.opts.PassiveMinSamples, m.opts.PassiveRateMilli)
 	}
 	breached := cs.passive.Add(1, boolToInt(failed), now)
 	ns, ev := applyPassive(*cs.st, breached, now, m.opts.OpenFor)
@@ -446,7 +451,7 @@ func providerViewOf(st *ProviderState, srcs map[string]Channel) ProviderView {
 }
 
 // aliasViewOf 单别名换道率视图。
-func aliasViewOf(alias string, win *RingWindow, now time.Time) AliasView {
+func aliasViewOf(alias string, win *fixedWindow, now time.Time) AliasView {
 	ratio, samples, breached := win.Snapshot(now)
 	return AliasView{Alias: alias, RatioMilli: ratio, Samples: samples, Breached: breached}
 }

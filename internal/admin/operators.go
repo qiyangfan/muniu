@@ -23,6 +23,15 @@ import (
 
 const adminCookie = "muniu_admin_session"
 
+// ActorKind 词表(actor.kind 落库审计 actor_kind 列单源):federated 为 Keycloak 会话轨;
+// token 为共享管理令牌轨;login 为免鉴权动作的兜底归因(统一登出/匿名)。判定与写入
+// 一律经常量,禁止散落字面量。
+const (
+	ActorKindFederated = "federated"
+	ActorKindToken     = "token"
+	ActorKindLogin     = "login"
+)
+
 type actorKey struct{}
 
 // Actor 身份与范围沿 request context 传播；共享令牌保留具名但不冒认个人归因。
@@ -99,7 +108,7 @@ func resolveActor(d Deps, w http.ResponseWriter, r *http.Request) (Actor, bool) 
 	if cookie, err := r.Cookie(adminCookie); err == nil && d.AdminAuth != nil {
 		p, err := d.AdminAuth.Session(r.Context(), cookie.Value)
 		if err == nil {
-			actor = Actor{Kind: "federated", Name: p.Username, Subject: p.Subject, Scope: p.Scope}
+			actor = Actor{Kind: ActorKindFederated, Name: p.Username, Subject: p.Subject, Scope: p.Scope}
 			// 范围解析随请求读一次绑定;管理面基数极小,不引入缓存层。
 			ids, err := store.AdminPrincipalTenants(r.Context(), d.DB, p.Subject)
 			if err != nil {
@@ -114,7 +123,7 @@ func resolveActor(d Deps, w http.ResponseWriter, r *http.Request) (Actor, bool) 
 	}
 	if actor.Kind == "" && d.Token != "" &&
 		secureEqual(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), d.Token) {
-		actor = Actor{Kind: "token", Name: "management-token", Scope: ScopeGlobal, TenantIDs: []string{}}
+		actor = Actor{Kind: ActorKindToken, Name: "management-token", Scope: ScopeGlobal, TenantIDs: []string{}}
 	}
 	if actor.Kind == "" {
 		d.Logger.Warn("管理面鉴权失败", "request_id", logging.RequestIDFrom(r.Context()))
@@ -153,7 +162,7 @@ func optionalSessionActor(d Deps, r *http.Request) Actor {
 	if err != nil {
 		return Actor{}
 	}
-	actor := Actor{Kind: "federated", Name: p.Username, Subject: p.Subject, Scope: p.Scope, TenantIDs: []string{}}
+	actor := Actor{Kind: ActorKindFederated, Name: p.Username, Subject: p.Subject, Scope: p.Scope, TenantIDs: []string{}}
 	if ids, err := store.AdminPrincipalTenants(r.Context(), d.DB, p.Subject); err == nil {
 		actor.TenantIDs = ids
 	}
@@ -523,7 +532,7 @@ func auditOperators(d Deps, mux *http.ServeMux, next http.Handler) http.Handler 
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		detail, _ = auditSummary(body)
 		// cookie 承载的Keycloak会话一律过 CSRF;令牌轨不走浏览器凭证
-		if actor.Kind == "federated" {
+		if actor.Kind == ActorKindFederated {
 			if err := csrf.Check(r); err != nil {
 				writeAdminError(aw, r, 403, protocol.TypeAuthFailed, "cross_origin_denied", "不允许跨站管理操作")
 				return
@@ -542,7 +551,7 @@ func (aw *auditWriter) finishAudit(d Deps, r *http.Request, actor Actor, detail 
 	}
 	// 免鉴权 POST(当前仅统一登出)没有 actor:会话可能已过期,仍须留下动作行。
 	if actor.Kind == "" {
-		actor = Actor{Kind: "login", Name: "anonymous"}
+		actor = Actor{Kind: ActorKindLogin, Name: "anonymous"}
 	}
 	status := aw.status
 	if panicValue != nil {

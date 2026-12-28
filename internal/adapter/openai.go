@@ -251,13 +251,13 @@ func nativeStreamEventOf(ev responsesStreamEvent) ([]byte, EventMeta, error) {
 
 // responsesContentChunk 文本增量 → 内部 chunk 字面量。
 func responsesContentChunk(delta string) string {
-	return `{"choices":[{"index":0,"delta":{"content":` + mustJSON2(delta) + `}}]}`
+	return `{"choices":[{"index":0,"delta":{"content":` + MustJSON(delta) + `}}]}`
 }
 
 // responsesArgumentsChunk 工具参数增量 → 内部 chunk 字面量。
 func responsesArgumentsChunk(delta string) string {
 	return `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":` +
-		mustJSON2(delta) + `}}]}}]}`
+		MustJSON(delta) + `}}]}}]}`
 }
 
 // responsesTerminalChunk completed/incomplete 终帧 → 带 finish_reason 的内部 chunk，
@@ -309,7 +309,7 @@ func (o *OpenAI) PrepareNativeFetch(verb, respID, apiKey string) (*Outbound, err
 	}, nil
 }
 
-// chunkBytes2 与 mustJSON2 为极小封装，与 bridge 包各自持有一份以避免引依赖。
+// chunkBytes2 极小封装：空 payload 归零字节，调用方跳过写出。
 func chunkBytes2(payload string) []byte {
 	if payload == "" {
 		return nil
@@ -317,10 +317,14 @@ func chunkBytes2(payload string) []byte {
 	return []byte(payload)
 }
 
-func mustJSON2(s string) string {
-	b, err := json.Marshal(s)
+// MustJSON 值 → JSON 字面量，序列化失败返回 null：构造的都是可控 wire 形态
+// （字符串/数值/结构），失败即程序错误，null 让下游显式可见而非静默吞形。
+// 曾三写(adapter 两份 + bridge 一份,以「避免引依赖」为由互相手抄——bridge 本就
+// import adapter,理由不成立),收敛于此;protocol 只依赖 stdlib,自带一份不反向。
+func MustJSON(v any) string {
+	b, err := json.Marshal(v)
 	if err != nil {
-		return `""`
+		return "null"
 	}
 	return string(b)
 }

@@ -16,6 +16,7 @@ type sseFrameSink interface {
 	feedEvents(line string) [][]byte // 一帧内容 data 翻译出的协议事件序列
 	failedEvent(msg string) []byte   // 流中错误帧的协议事件
 	doneEvents() [][]byte            // [DONE] 终态事件序列
+	interrupted() []byte             // 流已开始未收尾的断流兜底事件;nil=无合成(gemini)
 	rewriteResidual()                // 流未开始时 tail 残留的协议化改写（finish 专用，信封形态各异）
 }
 
@@ -107,7 +108,8 @@ func (c *sseStreamCore) complete() {
 
 // finish 委托返回后兜底：直通模式零兜底（上游形态已原样转发，不合成任何帧）。
 // 管道在流开始前失败时 writeError 写单行 JSON 信封、无 \n\n 分隔，tail 残留即信封，
-// 交 rewriteResidual 按协议形态改写；流已开始未收尾按断流合成协议失败事件。
+// 交 rewriteResidual 按协议形态改写；流已开始未收尾按断流合成协议失败事件，
+// 合成差异经 sink.interrupted 注入(gemini 无 finish 期合成机制,返回 nil 即零兜底)。
 func (c *sseStreamCore) finish() {
 	if c.finished || c.native {
 		return
@@ -116,8 +118,10 @@ func (c *sseStreamCore) finish() {
 		c.sink.rewriteResidual()
 		return
 	}
-	c.emit(appendSSE(c.sink.failedEvent(sseAbortMsg)))
-	c.finished = true
+	if ev := c.sink.interrupted(); len(ev) > 0 {
+		c.emit(appendSSE(ev))
+		c.finished = true
+	}
 }
 
 func (c *sseStreamCore) emit(frame []byte) {
@@ -135,7 +139,7 @@ func (c *sseStreamCore) Flush() {
 }
 
 // bufferedNonStreamCore 入站非流式 writer 的共享骨架：状态码记忆、提交位与直通模式位，
-// 翻译路径 200 成功体缓冲、委托返回后由各协议 flush 改写。错误信封处置按协议分流：
+// 翻译路径 200 成功体缓冲、委托返回后经 rewriteSuccess 钩子改写写出。错误信封处置按协议分流：
 // messages/responses 的信封原样直写（bufferErrors=false），gemini 须缓冲后在 flush 统一
 // 改写为 Gemini 信封形态（bufferErrors=true）。
 type bufferedNonStreamCore struct {
@@ -145,6 +149,8 @@ type bufferedNonStreamCore struct {
 	flushed      bool
 	native       bool // 直通模式位，setNativeMode 仅首字节提交前生效
 	bufferErrors bool // 错误信封是否随成功体一同缓冲改写，仅 gemini 置位
+	// rewriteSuccess 翻译路径 200 成功体的协议改写钩子(构造时注入);失败或 nil 即原样透传。
+	rewriteSuccess func(body []byte) []byte
 }
 
 // setNativeMode 直通模式位：首字节提交前唯一切换点，已提交绝不切换。
@@ -177,4 +183,17 @@ func (w *bufferedNonStreamCore) Flush() {
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+// writeSuccessTranslated 翻译路径 200 成功体的通用 flush:守卫(直通已恒等直写、错误信封
+// 按协议处置)与写出单源,协议差异仅在 rewriteSuccess 钩子。
+func (w *bufferedNonStreamCore) writeSuccessTranslated() {
+	if w.native || w.status != http.StatusOK {
+		return
+	}
+	out := w.body.Bytes()
+	if w.rewriteSuccess != nil {
+		out = w.rewriteSuccess(out)
+	}
+	_, _ = w.ResponseWriter.Write(out)
 }

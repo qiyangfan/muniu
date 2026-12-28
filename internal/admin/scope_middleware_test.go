@@ -54,10 +54,8 @@ func TestScopeMiddleware_路由准入与审计留痕(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetAdminPrincipalScope(ctx, d.DB, p.Subject, "TENANT",
-		[]string{"01900000-0000-7000-8000-000000000001"}); err != nil {
-		t.Fatal(err)
-	}
+	grantPrincipalScope(t, d.DB, p.Subject, "TENANT",
+		[]string{"01900000-0000-7000-8000-000000000001"})
 
 	// 空绑定 TENANT:whoami 可达,其余一律 403。
 	rr := httptest.NewRecorder()

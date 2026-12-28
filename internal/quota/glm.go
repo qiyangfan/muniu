@@ -12,11 +12,13 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/solvela/muniu/internal/obskit"
 )
 
 type glmQuerier struct {
 	endpoint string
-	client   *http.Client // 渠道出站代理 client;nil = 共享 quotaHTTP
+	client   *http.Client // 渠道出站代理 client;nil = 共享 obskit.DefaultHTTP
 }
 
 type glmResp struct {
@@ -60,7 +62,7 @@ func glmKindNormalize(t string, unit *int) string {
 // 未知显式 unit 跳过,未知 type 透传原名小写,解析异常不产出窗口以免污染号池。
 func (q *glmQuerier) Query(ctx context.Context, key string) ([]Window, error) {
 	var body glmResp
-	if err := fetchJSON(ctx, q.client, q.endpoint, key, "rawAuth", &body); err != nil {
+	if err := obskit.FetchJSON(ctx, q.client, q.endpoint, key, "rawAuth", "quota", &body); err != nil {
 		return nil, err
 	}
 	limits := body.Data.Limits
@@ -85,7 +87,7 @@ func (q *glmQuerier) Query(ctx context.Context, key string) ([]Window, error) {
 
 	}
 	if len(out) == 0 {
-		return nil, qerr(ClassParse, "quota: glm 无可解析窗口(端点形态可能漂移,待更新 conformance fixture)")
+		return nil, obskit.NewError(obskit.ClassParse, "quota: glm 无可解析窗口(端点形态可能漂移,待更新 conformance fixture)")
 	}
 	return out, nil
 }

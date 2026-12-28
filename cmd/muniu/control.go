@@ -254,7 +254,7 @@ func (a *snapshotApplier) pricingRecords(entries []control.PricingEntry, now tim
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("价目 %s 非法: %w", e.Alias, err)
 		}
-		tbl, err := pricingTableFromRecord(rec, a.wiring.settlement, a.wiring.fxMilli)
+		tbl, err := metering.PricingTableFromRecord(rec, a.wiring.settlement, a.wiring.fxMilli)
 		if err != nil {
 			return nil, nil, false, err
 		}

@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/solvela/muniu/internal/store"
 )
 
 // SchemaVersion 控制面契约的本地消费版本；X-01 冻结后随契约升级。
@@ -195,7 +197,8 @@ func validateTenant(i int, t Tenant) error {
 	if t.ID == "" || t.Name == "" {
 		return fmt.Errorf("租户[%d]缺少 id/name", i)
 	}
-	if t.Status != "active" && t.Status != "disabled" {
+	// 状态词表单源在 store.Status*(落库同源),快照值域与本地租户行一致
+	if t.Status != store.StatusActive && t.Status != store.StatusDisabled {
 		return fmt.Errorf("租户 %s status 非法 %q", t.ID, t.Status)
 	}
 	if err := validateTenantLimits(t); err != nil {

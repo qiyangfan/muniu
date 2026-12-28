@@ -4,7 +4,6 @@ package protocol
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 )
@@ -26,6 +25,9 @@ type GeminiUnsupportedError struct {
 }
 
 func (e *GeminiUnsupportedError) Error() string { return "gemini: " + e.Code }
+
+// UnsupportedCode 机器码,失格判定经 UnsupportedError 接口统一取码。
+func (e *GeminiUnsupportedError) UnsupportedCode() string { return e.Code }
 
 func geminiInvalid() *GeminiUnsupportedError {
 	return &GeminiUnsupportedError{Code: CodeGeminiInputInvalid, Status: "INVALID_ARGUMENT"}
@@ -97,18 +99,12 @@ func TranslateGeminiRequestEx(pathModel string, body []byte, stream bool) *Trans
 	switch {
 	case err == nil:
 		res.Chat = req
-	case isGeminiIneligible(err):
+	case isIneligible(err, CodeGeminiContentPartUnsupported):
 		res.Ineligible = err
 	default:
 		res.Fatal = err
 	}
 	return res
-}
-
-// isGeminiIneligible 翻译能力缺口判定：仅内容部件类可经原生直通服务。
-func isGeminiIneligible(err error) bool {
-	var ge *GeminiUnsupportedError
-	return errors.As(err, &ge) && ge.Code == CodeGeminiContentPartUnsupported
 }
 
 // TranslateGeminiRequest 将 generateContent 请求转换为规范 chat 请求；模型名来自路径，流式模式由端点决定。
@@ -138,45 +134,24 @@ func TranslateGeminiRequest(pathModel string, body []byte, stream bool) (*ChatRe
 		return nil, err
 	}
 
-	var b strings.Builder
-	b.WriteString(`{"model":`)
-	b.Write(mustJSON(pathModel))
-	b.WriteString(`,"messages":[` + strings.Join(msgs, ",") + `]`)
-	if stream {
-		b.WriteString(`,"stream":true`)
-	}
-	writeGeminiSampling(&b, &gr.GenerationConfig)
-	if tools != "" {
-		b.WriteString(`,"tools":` + tools)
-	}
-	if toolChoice != "" {
-		b.WriteString(`,"tool_choice":` + toolChoice)
-	}
-	b.WriteString(`}`)
+	// canonical 组装单源 canonicalBuilder：字段序 = stream → temperature → top_p → top_k →
+	// max_tokens → stop → tools → tool_choice，即 wire 契约。
+	cb := &canonicalBuilder{}
+	cb.open(pathModel)
+	cb.writeMessages(msgs)
+	cb.writeSampling(samplingFields{
+		stream:      stream,
+		maxTokens:   gr.GenerationConfig.MaxOutputTokens,
+		temperature: gr.GenerationConfig.Temperature,
+		topP:        gr.GenerationConfig.TopP,
+		topK:        gr.GenerationConfig.TopK,
+		stop:        gr.GenerationConfig.StopSequences,
+	})
+	cb.writeRawField("tools", tools)
+	cb.writeRawField("tool_choice", toolChoice)
 
 	// canonical JSON 经既有解析器回填 typed 字段，避免两套解析。
-	return ParseChatRequest([]byte(b.String()))
-}
-
-// writeGeminiSampling generationConfig → chat 采样参数，字段序即 wire 契约。
-func writeGeminiSampling(b *strings.Builder, gc *geminiGenConfig) {
-	if gc.Temperature != nil {
-		b.WriteString(`,"temperature":` + fmt.Sprint(*gc.Temperature))
-	}
-	if gc.TopP != nil {
-		b.WriteString(`,"top_p":` + fmt.Sprint(*gc.TopP))
-	}
-	// topK → canonical top_k，qwen 系字段；与 top_p 同路透传，治理 Raw 层可裁决
-	if gc.TopK != nil {
-		b.WriteString(`,"top_k":` + fmt.Sprint(*gc.TopK))
-	}
-	if gc.MaxOutputTokens != nil && *gc.MaxOutputTokens > 0 {
-		b.WriteString(`,"max_tokens":` + fmt.Sprint(*gc.MaxOutputTokens))
-	}
-	if len(gc.StopSequences) > 0 {
-		tj, _ := json.Marshal(gc.StopSequences)
-		b.WriteString(`,"stop":` + string(tj))
-	}
+	return ParseChatRequest(cb.finish())
 }
 
 // geminiToolChoiceToChat toolConfig → chat tool_choice 字面量；缺省或未声明 mode 时返回空串。
@@ -224,41 +199,28 @@ func geminiMessagesToChat(gr geminiRequest) ([]string, error) {
 }
 
 // geminiToolsToChat 工具声明 → chat function 数组字面量；无有效声明时返回空串。
+// 编码单源 chatToolsJSON(canonical.go),Gemini 侧差异仅在源 DTO 与参数解码错误归类。
 func geminiToolsToChat(tools []geminiTool) (string, error) {
-	if len(tools) == 0 {
-		return "", nil
-	}
-	out := make([]map[string]any, 0, len(tools))
+	var decls []toolDecl
 	for _, tl := range tools {
 		for _, fd := range tl.FunctionDeclarations {
-			fn := map[string]any{"name": fd.Name}
-			if fd.Description != "" {
-				fn["description"] = fd.Description
-			}
+			d := toolDecl{Name: fd.Name, Description: fd.Description}
 			if len(fd.Parameters) > 0 && string(fd.Parameters) != "null" {
 				var schema any
 				if json.Unmarshal(fd.Parameters, &schema) != nil {
 					return "", geminiInvalid()
 				}
-				fn["parameters"] = schema
+				d.Parameters, d.HasParams = schema, true
 			}
-			out = append(out, map[string]any{"type": "function", "function": fn})
+			decls = append(decls, d)
 		}
 	}
-	if len(out) == 0 {
-		return "", nil
-	}
-	tj, _ := json.Marshal(out)
-	return string(tj), nil
+	return chatToolsJSON(decls), nil
 }
 
 // geminiSystemToText systemInstruction → 文本，接受字符串快捷形态或 text 部件块。
 func geminiSystemToText(raw json.RawMessage) (string, error) {
-	if raw[0] == '"' {
-		var s string
-		if json.Unmarshal(raw, &s) != nil {
-			return "", geminiInvalid()
-		}
+	if s, ok := rawJSONString(raw); ok {
 		return s, nil
 	}
 	var wrapper struct {
@@ -284,11 +246,12 @@ func geminiSystemToText(raw json.RawMessage) (string, error) {
 func geminiPartsToChat(
 	role string, parts []geminiPart, callSeq map[string]int, lastCallID map[string]string,
 ) ([]string, error) {
-	acc := &geminiPartsAcc{role: role}
+	acc := &geminiPartsAcc{partAcc: partAcc{role: role}}
 	for _, p := range parts {
-		// 按部件字段顺序处理：text 与 inlineData 可并存于同一部件，函数部件互斥
-		if p.Text != "" {
-			acc.textParts = append(acc.textParts, p.Text)
+		// 按部件字段顺序处理：text 与 inlineData 可并存于同一部件，函数部件互斥；
+		// thought 请求部件丢弃（映射表契约：签名回传语义不成立），不并正文避免多计 token 与污染上下文
+		if p.Text != "" && !p.Thought {
+			acc.addText(p.Text)
 		}
 		if p.InlineData != nil {
 			if !strings.HasPrefix(p.InlineData.MimeType, "image/") {
@@ -311,57 +274,42 @@ func geminiPartsToChat(
 			}
 			acc.msgs = append(acc.msgs, out)
 		}
-		// thought 请求部件丢弃，签名回传语义不成立
 	}
 	return acc.done(), nil
 }
 
-// geminiPartsAcc 单 content 的 parts 翻译累积态：文本与图片等待合并，工具调用成组输出。
+// geminiPartsAcc 单 content 的 parts 翻译累积态：在共享基座 partAcc(canonical.go) 上
+// 扩展多模态 inlineData 部件，flushText 覆写为「有图片升格 image_url 数组形态」。
 type geminiPartsAcc struct {
-	role      string
-	textParts []string
+	partAcc
 	imageURLs []string
-	toolCalls []string
-	msgs      []string
 }
 
+// flushText 覆写基线：无图片走纯文本换行合并；有图片时 content 升格为多模态数组，
+// 文本部件以 text 形态并入，data URL 由 inlineData 合成。
 func (a *geminiPartsAcc) flushText() {
-	if len(a.textParts) == 0 && len(a.imageURLs) == 0 {
+	if len(a.imageURLs) == 0 {
+		a.flushPlainText()
 		return
 	}
-	if len(a.imageURLs) == 0 {
-		a.msgs = append(a.msgs, chatUserTextJSON(a.role, strings.Join(a.textParts, "\n")))
-	} else {
-		// 多模态：canonical image_url 形态，data URL 由 inlineData 合成
-		content := `[`
-		for i, u := range a.imageURLs {
-			if i > 0 {
-				content += `,`
-			}
-			content += `{"type":"image_url","image_url":{"url":` + string(mustJSON(u)) + `}}`
+	content := `[`
+	for i, u := range a.imageURLs {
+		if i > 0 {
+			content += `,`
 		}
-		if len(a.textParts) > 0 {
-			content += `,{"type":"text","text":` + string(mustJSON(strings.Join(a.textParts, "\n"))) + `}`
-		}
-		content += `]`
-		a.msgs = append(a.msgs, `{"role":`+string(mustJSON(a.role))+`,"content":`+content+`}`)
+		content += `{"type":"image_url","image_url":{"url":` + string(mustJSON(u)) + `}}`
 	}
+	if len(a.textParts) > 0 {
+		content += `,{"type":"text","text":` + string(mustJSON(strings.Join(a.textParts, "\n"))) + `}`
+	}
+	content += `]`
+	a.msgs = append(a.msgs, `{"role":`+string(mustJSON(a.role))+`,"content":`+content+`}`)
 	a.textParts, a.imageURLs = nil, nil
 }
 
-// done 收尾：有工具调用时文本并入 tool_calls 消息(content 为 null 或合并文本)，否则补发纯文本消息。
+// done 收束：见 accDone(canonical.go)，flush 递入覆写后的 flushText。
 func (a *geminiPartsAcc) done() []string {
-	if len(a.toolCalls) > 0 {
-		content := "null"
-		if len(a.textParts) > 0 {
-			content = string(mustJSON(strings.Join(a.textParts, "\n")))
-		}
-		a.msgs = append(a.msgs, `{"role":`+string(mustJSON(a.role))+`,"content":`+content+
-			`,"tool_calls":[`+strings.Join(a.toolCalls, ",")+`]}`)
-		return a.msgs
-	}
-	a.flushText()
-	return a.msgs
+	return accDone(&a.partAcc, a.flushText)
 }
 
 // geminiFunctionCallToChat functionCall → chat tool_calls 元素字面量，并按名登记 id 供 response 回指。
@@ -393,8 +341,9 @@ func geminiFunctionResponseToChat(fr *geminiPartFunctionResponse, lastCallID map
 	return chatToolMessageJSON(id, content), nil
 }
 
-// translateGeminiToolConfig functionCallingConfig.mode → chat tool_choice，完整映射含 NONE。
-// allowedFunctionNames 单元素 → 具名形态；多元素或无 mode 无名单 → 静默丢弃。
+// translateGeminiToolConfig functionCallingConfig.mode → chat tool_choice，完整映射含 NONE；
+// 枚举经 geminiToolModeToChat 单源表(wiremap.go)。allowedFunctionNames 单元素 → 具名形态
+// (与出站具名→单元素名单互为镜像)；多元素或无 mode 无名单 → 静默丢弃。
 func translateGeminiToolConfig(raw json.RawMessage) (string, error) {
 	var cfg struct {
 		FunctionCallingConfig struct {
@@ -406,37 +355,24 @@ func translateGeminiToolConfig(raw json.RawMessage) (string, error) {
 		return "", geminiInvalid()
 	}
 	switch cfg.FunctionCallingConfig.Mode {
-	case "AUTO":
-		return `"auto"`, nil
+	case "":
+		return "", nil // 未声明 mode，不映射，保持上游缺省行为
 	case "ANY":
 		if len(cfg.FunctionCallingConfig.AllowedFunctionNames) == 1 {
 			name := string(mustJSON(cfg.FunctionCallingConfig.AllowedFunctionNames[0]))
 			return `{"type":"function","function":{"name":` + name + `}}`, nil
 		}
-		return `"required"`, nil
-	case "NONE":
-		return `"none"`, nil
-	case "":
-		return "", nil // 未声明 mode，不映射，保持上游缺省行为
+		return `"` + geminiToolModeToChat["ANY"] + `"`, nil
 	default:
-		return "", geminiInvalid()
+		v, ok := geminiToolModeToChat[cfg.FunctionCallingConfig.Mode]
+		if !ok {
+			return "", geminiInvalid()
+		}
+		return `"` + v + `"`, nil
 	}
 }
 
 // ---- 响应侧映射：canonical chat → Gemini 形态 ----
-
-// geminiFinishReasonFromChat chat finish_reason → Gemini finishReason 的固定映射，
-// 未知值兜底 STOP，与出站适配器映射互为镜像。
-func geminiFinishReasonFromChat(finish string) string {
-	switch finish {
-	case "length":
-		return "MAX_TOKENS"
-	case "content_filter":
-		return "SAFETY"
-	default: // stop，含 tool_calls，Gemini 以 STOP 收束工具调用
-		return "STOP"
-	}
-}
 
 // GenerateContentResponseFromChat 非流式：chat.completion → GenerateContentResponse。
 // reasoning_content → thought 部件，仅展示用，签名回传语义不成立；
@@ -461,7 +397,7 @@ func GenerateContentResponseFromChat(chatBody []byte, modelVersion string) ([]by
 	}
 	candidate := map[string]any{
 		"content":      map[string]any{"parts": parts, "role": "model"},
-		"finishReason": geminiFinishReasonFromChat(finish),
+		"finishReason": GeminiFinishReasonFromChat(finish),
 		"index":        0,
 	}
 	resp := map[string]any{
@@ -531,13 +467,12 @@ func geminiUsage(u map[string]int64) map[string]any {
 // 内容增量帧在前，携带 finishReason+usageMetadata 的终帧收尾；工具调用在收束帧一次性发出，
 // Gemini functionCall 部件为完整对象，无增量形态。非并发安全，单请求单实例。
 type GeminiStreamEncoder struct {
-	modelVersion string
-	usage        *Usage
-	finish       string
-	toolArgs     map[int]*strings.Builder
-	toolNames    map[int]string
-	toolOrder    []int
-	done         bool
+	streamEncoderBase // usage/done 单源 streambase.go；Feed 主循环不入骨架，差异见 Feed 注释
+	modelVersion      string
+	finish            string
+	toolArgs          map[int]*strings.Builder
+	toolNames         map[int]string
+	toolOrder         []int
 }
 
 // NewGeminiStreamEncoder 构造；modelVersion 回显给客户端，展示用。
@@ -561,17 +496,21 @@ func (e *GeminiStreamEncoder) geminiDeltaFrame(parts []map[string]any) []byte {
 }
 
 // Feed 消费一帧上游 OpenAI chunk，返回待写的 Gemini 流帧，可空。
+// choice-0 过滤与 usage 捕获单源 streambase.go；主循环不入 feedChunk 骨架——
+// 工具收束帧全量发射、无 item 生命周期，且无首帧补发钩子。
 func (e *GeminiStreamEncoder) Feed(chunk []byte) [][]byte {
 	c, err := ParseStreamChunk(chunk)
 	if err != nil {
 		return nil
 	}
 	if e.done {
+		// 与 responses/messages 编码器的时点差异：done 后直接丢弃而非吸收迟到 usage——
+		// gemini 上游 usageMetadata 挂 finish 终帧，Feed 已在 done 前吸收，无独立迟到 usage 帧
 		return nil
 	}
 	var out [][]byte
 	for _, ch := range c.Choices {
-		if ch.Index != nil && *ch.Index != 0 {
+		if !isLeadChoice(&ch) {
 			continue // 仅映射首 choice，防御多 choice 合流错乱
 		}
 		if parts := geminiDeltaParts(&ch.Delta); len(parts) > 0 {
@@ -582,9 +521,7 @@ func (e *GeminiStreamEncoder) Feed(chunk []byte) [][]byte {
 			e.finish = *ch.FinishReason
 		}
 	}
-	if c.Usage != nil {
-		e.usage = c.Usage
-	}
+	e.captureUsage(c)
 	return out
 }
 
@@ -658,7 +595,7 @@ func (e *GeminiStreamEncoder) Complete() [][]byte {
 	return append(out, e.event(map[string]any{
 		"candidates": []any{map[string]any{
 			"content": map[string]any{"parts": []any{}, "role": "model"},
-			"index":   0, "finishReason": geminiFinishReasonFromChat(e.finish),
+			"index":   0, "finishReason": GeminiFinishReasonFromChat(e.finish),
 		}},
 		"usageMetadata": geminiUsage(u),
 	}))

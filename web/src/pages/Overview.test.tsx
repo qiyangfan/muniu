@@ -62,4 +62,22 @@ describe("总览页投递横幅", () => {
     );
     expect(screen.queryByText(/告警通知发送失败/)).toBeNull();
   });
+
+  it("usage 加载失败仅图表区报错,投递横幅与统计卡保留", async () => {
+    // 整页报废会让「通道挂了不能再用通道自报」的横幅唯一落库可见点消失,故锁此降级面。
+    vi.mocked(api.usage).mockRejectedValue(new Error("boom"));
+    vi.mocked(api.alertDeliveryStatus).mockResolvedValue(
+      delivery({
+        failing: true,
+        last_summary: "渠道 p 余额约可支撑 2 天",
+        last_error: "http_status_503",
+        failure_count: 3,
+        last_failure_at: "2026-10-30T08:00:00Z",
+      }),
+    );
+    render(<Overview />);
+    await vi.waitFor(() => expect(screen.getByText(/告警通知发送失败/)).toBeTruthy());
+    expect(screen.getAllByText(/语义缓存条目/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/按日用量加载失败/)).toBeTruthy();
+  });
 });

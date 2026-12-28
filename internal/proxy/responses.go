@@ -55,7 +55,17 @@ func (p *Proxy) HandlerResponses() http.Handler {
 			p.handleChat(sw, r2)
 			return
 		}
-		nw := &responsesNonStreamWriter{ResponseWriter: w, respID: respID}
+		nw := &responsesNonStreamWriter{
+			bufferedNonStreamCore: bufferedNonStreamCore{
+				ResponseWriter: w,
+				rewriteSuccess: func(body []byte) []byte {
+					if rewritten, err := protocol.ResponsesObjectFromChat(body, respID); err == nil {
+						return rewritten
+					}
+					return body
+				},
+			},
+		}
 		defer nw.flush()
 		p.handleChat(nw, r2)
 	})
@@ -208,19 +218,12 @@ func responsesRejectMessage(code string) string {
 
 type responsesNonStreamWriter struct {
 	bufferedNonStreamCore
-	respID string
 }
 
-// flush 在委托返回后执行：翻译路径 200 成功体改写为 Responses 对象，直通恒等写无缓冲。
+// flush 在委托返回后执行：翻译路径 200 成功体经 rewriteSuccess 钩子改写为 Responses 对象
+// (core 通用 flush 单点)，直通恒等写无缓冲。
 func (w *responsesNonStreamWriter) flush() {
-	if w.native || w.status != http.StatusOK {
-		return // 直通已恒等直写，错误信封已在 Write 直写
-	}
-	out := w.body.Bytes()
-	if rewritten, err := protocol.ResponsesObjectFromChat(out, w.respID); err == nil {
-		out = rewritten
-	}
-	_, _ = w.ResponseWriter.Write(out)
+	w.writeSuccessTranslated()
 }
 
 // ---- 流式：骨架承载直通位、分帧泵与首帧不变式；协议差异经 sink 注入，[DONE] 转 completed ----
@@ -238,6 +241,9 @@ func (w *responsesStreamWriter) feedEvents(line string) [][]byte { return w.enc.
 func (w *responsesStreamWriter) failedEvent(msg string) []byte { return w.enc.Failed(msg) }
 
 func (w *responsesStreamWriter) doneEvents() [][]byte { return [][]byte{w.enc.Complete()} }
+
+// interrupted 流已开始未收尾的断流兜底(finish 单模板经 sink 注入):合成协议失败事件。
+func (w *responsesStreamWriter) interrupted() []byte { return w.failedEvent(sseAbortMsg) }
 
 // rewriteResidual 流未开始时的 tail 残留处理：管道错误信封原样透传，状态码已由
 // 管道 WriteHeader 写出，不可重复，此处仅透传 body。

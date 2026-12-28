@@ -202,18 +202,18 @@ func bridgeBaseFields(
 	col *msgCollector, in *protocol.ChatRequest, upstreamModel string, maxTokens int64,
 ) map[string]json.RawMessage {
 	out := map[string]json.RawMessage{
-		"model":      json.RawMessage(mustJSON(upstreamModel)),
-		"max_tokens": json.RawMessage(mustJSON(maxTokens)),
-		"messages":   json.RawMessage(mustJSON(wireMessages(col.msgs))),
+		"model":      json.RawMessage(adapter.MustJSON(upstreamModel)),
+		"max_tokens": json.RawMessage(adapter.MustJSON(maxTokens)),
+		"messages":   json.RawMessage(adapter.MustJSON(wireMessages(col.msgs))),
 	}
 	if in.Stream {
 		out["stream"] = json.RawMessage("true")
 	}
 	if len(col.systemParts) > 0 {
-		out["system"] = json.RawMessage(mustJSON(strings.Join(col.systemParts, "\n\n")))
+		out["system"] = json.RawMessage(adapter.MustJSON(strings.Join(col.systemParts, "\n\n")))
 	}
 	if in.Temperature != nil {
-		out["temperature"] = json.RawMessage(mustJSON(*in.Temperature))
+		out["temperature"] = json.RawMessage(adapter.MustJSON(*in.Temperature))
 	}
 	return out
 }
@@ -282,36 +282,20 @@ func appendBridgeTools(out map[string]json.RawMessage, fields map[string]json.Ra
 		tools = append(tools, aTool{Name: tl.Function.Name, Description: tl.Function.Description, InputSchema: schema})
 	}
 	if len(tools) > 0 {
-		out["tools"] = json.RawMessage(mustJSON(tools))
+		out["tools"] = json.RawMessage(adapter.MustJSON(tools))
 	}
 	return nil
 }
 
-// appendBridgeToolChoice 将 OpenAI 枚举或具名形态翻译为 Anthropic 形态，含 none，已经冒烟实证。
+// appendBridgeToolChoice 将 OpenAI 枚举或具名形态翻译为 Anthropic 形态，含 none，已经冒烟实证；
+// 双向映射单源 protocol.AnthropicToolChoiceLiteral(wiremap.go),nil 即无对应语义静默丢弃。
 func appendBridgeToolChoice(out map[string]json.RawMessage, fields map[string]json.RawMessage) {
 	raw, ok := fields["tool_choice"]
 	if !ok {
 		return
 	}
-	var tc struct {
-		Type     string `json:"type"`
-		Function struct {
-			Name string `json:"name"`
-		} `json:"function"`
-	}
-	if json.Unmarshal(raw, &tc) != nil {
-		return
-	}
-	switch {
-	case tc.Type == "auto":
-		out["tool_choice"] = json.RawMessage(`{"type":"auto"}`)
-	case tc.Type == "none":
-		// Anthropic none 形态，禁用工具强制纯文本作答；真上游冒烟实测接受该值
-		out["tool_choice"] = json.RawMessage(`{"type":"none"}`)
-	case tc.Type == "required":
-		out["tool_choice"] = json.RawMessage(`{"type":"any"}`)
-	case tc.Type == "function" && tc.Function.Name != "":
-		out["tool_choice"] = json.RawMessage(mustJSON(map[string]string{"type": "tool", "name": tc.Function.Name}))
+	if lit := protocol.AnthropicToolChoiceLiteral(raw); lit != nil {
+		out["tool_choice"] = lit
 	}
 }
 
@@ -474,22 +458,22 @@ func streamChunk(payload string, meta adapter.EventMeta) ([]byte, adapter.EventM
 func toolUseStartChunk(index int, id, name string) string {
 	return fmt.Sprintf(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":%d,"id":%s,`+
 		`"type":"function","function":{"name":%s,"arguments":""}}]}}]}`,
-		index, mustJSON(id), mustJSON(name))
+		index, adapter.MustJSON(id), adapter.MustJSON(name))
 }
 
 // contentBlockDeltaChunk 内容块增量 → OpenAI chunk，未知增量类型不可见。
 func contentBlockDeltaChunk(d *anthropicDelta, index int) ([]byte, adapter.EventMeta, error) {
 	switch d.Type {
 	case "text_delta":
-		return chunkBytes(`{"choices":[{"index":0,"delta":{"content":` + mustJSON(d.Text) + `}}]}`),
+		return chunkBytes(`{"choices":[{"index":0,"delta":{"content":` + adapter.MustJSON(d.Text) + `}}]}`),
 			adapter.EventMeta{HasContent: d.Text != ""}, nil
 	case "thinking_delta":
-		return chunkBytes(`{"choices":[{"index":0,"delta":{"reasoning_content":` + mustJSON(d.Thinking) + `}}]}`),
+		return chunkBytes(`{"choices":[{"index":0,"delta":{"reasoning_content":` + adapter.MustJSON(d.Thinking) + `}}]}`),
 			adapter.EventMeta{HasContent: d.Thinking != ""}, nil
 	case "input_json_delta":
 		// arguments 增量挂事件自带块序号，并行工具调用各占一段，不得硬编码 0 互相串扰
 		head := fmt.Sprintf(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":%d,"function":{"arguments":`, index)
-		return chunkBytes(head + mustJSON(d.PartialJSON) + `}}]}}]}`),
+		return chunkBytes(head + adapter.MustJSON(d.PartialJSON) + `}}]}}]}`),
 			adapter.EventMeta{HasContent: d.PartialJSON != ""}, nil
 	default:
 		return nil, adapter.EventMeta{}, nil
@@ -500,7 +484,7 @@ func contentBlockDeltaChunk(d *anthropicDelta, index int) ([]byte, adapter.Event
 func messageDeltaChunk(stopReason *string, outputTokens int64) string {
 	const tail = `}],"usage":{"prompt_tokens":0,"completion_tokens":%d}}`
 	return fmt.Sprintf(`{"choices":[{"index":0,"delta":{},"finish_reason":%s`+tail,
-		mustJSON(stopToFinish(pointerVal(stopReason))), outputTokens)
+		adapter.MustJSON(stopToFinish(pointerVal(stopReason))), outputTokens)
 }
 
 // anthropicContentBlockResp 是非流式响应 content 数组的元素形态。
@@ -535,7 +519,7 @@ func (a *Anthropic) RewriteResponse(body []byte) ([]byte, json.RawMessage, error
 
 	content := ""
 	var reasoning strings.Builder
-	var calls []chatToolCall
+	var calls []protocol.ChatToolCall
 	for _, blk := range resp.Content {
 		switch blk.Type {
 		case "text":
@@ -543,7 +527,7 @@ func (a *Anthropic) RewriteResponse(body []byte) ([]byte, json.RawMessage, error
 		case "thinking":
 			reasoning.WriteString(blk.Thinking)
 		case "tool_use":
-			calls = append(calls, newChatToolCall(len(calls), blk.ID, blk.Name, string(blk.Input)))
+			calls = append(calls, protocol.NewChatToolCall(len(calls), blk.ID, blk.Name, string(blk.Input)))
 		}
 	}
 
@@ -576,14 +560,7 @@ func (a *Anthropic) RewriteResponse(body []byte) ([]byte, json.RawMessage, error
 	return outBytes, usageBytes, nil
 }
 
-// chatToolCall/newChatToolCall 已下沉 protocol.ChatToolCall/NewChatToolCall(dto.go);
-// 本包保留别名以缩小改动面。
-type chatToolCall = protocol.ChatToolCall
-
-// newChatToolCall 构造 type=function 的完整工具调用对象。
-func newChatToolCall(index int, id, name, arguments string) chatToolCall {
-	return protocol.NewChatToolCall(index, id, name, arguments)
-}
+// chatToolCall/newChatToolCall 别名已拆除;同包直呼 protocol.ChatToolCall/NewChatToolCall(dto.go)。
 
 // anthropicChatUsage Anthropic usage → chat usage；统一形态缓存字段与 OpenAI details 形态并存，
 // 兼容客户端 SDK，计量取数复用。
@@ -596,27 +573,17 @@ func anthropicChatUsage(u anthropicRespUsage) map[string]any {
 	}
 }
 
-// stopToFinish 将 Anthropic stop_reason 映射为 OpenAI finish_reason。
-// pause_turn/refusal/model_context_window_exceeded 有明确对应语义的显式映射；
-// 未识别的 stop_reason 按 stop 处理。
+// stopToFinish 将 Anthropic stop_reason 映射为 OpenAI finish_reason，双向映射单源
+// protocol.AnthropicStopReasonToChat(wiremap.go):pause_turn/model_context_window_exceeded
+// 等子类型的归并与保真边界说明见该表注释;未识别的 stop_reason 按 stop 处理。
 func stopToFinish(stop string) string {
-	switch stop {
-	case "end_turn", "stop_sequence", "pause_turn":
-		return "stop"
-	case "max_tokens", "model_context_window_exceeded":
-		return "length"
-	case "tool_use":
-		return "tool_calls"
-	case "refusal":
-		return "content_filter"
-	case "":
-		return ""
-	default:
-		return "stop"
-	}
+	return protocol.AnthropicStopReasonToChat(stop)
 }
 
 // contentText 抽取消息内容：字符串原样；多模态数组取 text 部分拼接，非文本块丢弃，见 README 限制。
+// 与 adapter/gemini.go plainText 的语义微差(各自语义依据见其调用方,保留两份不合并):
+// 此处只认字符串与部件数组两形态,形态不明报错——调用方在消息累积期即报,
+// 配对/格式问题在出站前定位;gemini 侧不挑 type 且未知形态静默空串。
 func contentText(raw json.RawMessage) (string, error) {
 	if len(raw) == 0 {
 		return "", nil
@@ -647,15 +614,6 @@ func chunkBytes(payload string) []byte {
 		return nil
 	}
 	return []byte(payload)
-}
-
-// mustJSON 极小封装，标准库序列化失败时返回 null；构造的都是可控形态，失败即程序错误。
-func mustJSON(v any) string {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return "null"
-	}
-	return string(b)
 }
 
 func pointerVal(s *string) string {

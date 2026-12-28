@@ -168,6 +168,27 @@ func TestFetchJSON_分类与纪律(t *testing.T) {
 	}
 }
 
+// TestFetchJSON_超时归类 ctx 截止必须归 timeout 而非 network(告警/重试语义不同类),
+// 且错误链经 Unwrap 可被 errors.Is 穿透。
+func TestFetchJSON_超时归类(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	var out map[string]any
+	err := FetchJSON(ctx, srv.Client(), srv.URL+"/slow", "k", "bearer", "t", &out)
+	var oe *Error
+	if !errors.As(err, &oe) || oe.Class != ClassTimeout {
+		t.Fatalf("超时应归类 timeout, got %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("超时错误链应穿透 context.DeadlineExceeded: %v", err)
+	}
+}
+
 func TestParseFloat64(t *testing.T) {
 	if v, ok := ParseFloat64(" 1.5 "); !ok || v != 1.5 {
 		t.Fatalf("合法数值应通过: %v %v", v, ok)

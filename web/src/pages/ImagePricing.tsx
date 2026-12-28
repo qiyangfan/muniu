@@ -5,8 +5,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from "../components/ui/select";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import { errorMessage } from "../lib/utils";
+import { useApiQuery } from "../lib/use-api-query";
 import { api, type ImagePricingEntry } from "../lib/api";
 import { DataList, type DataCol } from "../components/data-list";
 import { ErrorAlert } from "../components/error-alert";
@@ -27,42 +28,18 @@ import {
 } from "../components/ui/alert-dialog";
 
 export default function ImagePricing({ readOnly = false }: { readOnly?: boolean }) {
-  const version = useRef(0);
-  const [rows, setRows] = useState<ImagePricingEntry[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [err, setErr] = useState("");
+  // 主列表读走 useApiQuery 单源:hook 内置请求序号守卫,保存/撤销后的重取
+  // (reload)不会被仍在途的旧首屏响应覆盖,原自造 version ref 据此退役。
+  const fetchRows = useCallback(() => api.listImagePricing().then((r) => r.pricing), []);
+  const { data: rowsData, err: loadErr, loaded, reload } = useApiQuery(fetchRows);
+  const rows = rowsData ?? [];
+  const [err, setErr] = useState(""); // 编辑保存/撤销失败车道,与加载错误分离
   const [editing, setEditing] = useState<string | null>(null);
   const [currency, setCurrency] = useState<"CNY" | "USD">("CNY");
   const [def, setDef] = useState("");
   const [tiers, setTiers] = useState("{}");
   const [busy, setBusy] = useState(false);
   const [remove, setRemove] = useState<string | null>(null);
-  // 初始加载态已由 state 初始化；请求结果在 Promise 回调中更新。
-  const fetchAll = useCallback(() => {
-    const current = ++version.current;
-    return api
-      .listImagePricing()
-      .then((r) => {
-        if (current !== version.current) return;
-        setRows(r.pricing);
-        setErr("");
-      })
-      .catch((e) => {
-        if (current === version.current) setErr(errorMessage(e));
-      })
-      .finally(() => {
-        if (current === version.current) setLoading(false);
-      });
-  }, []);
-  // 事件处理器路径:同步置加载态(effect 内禁同步 setState,事件回调不受限)
-  const refresh = useCallback(() => {
-    setLoading(true);
-    void fetchAll();
-  }, [fetchAll]);
-  useEffect(() => {
-    // 请求序号阻止较早响应覆盖较新的数据。
-    void fetchAll();
-  }, [fetchAll]);
   const edit = (r?: ImagePricingEntry) => {
     if (readOnly) return;
     setEditing(r?.alias ?? "");
@@ -134,7 +111,7 @@ export default function ImagePricing({ readOnly = false }: { readOnly?: boolean 
         tiers: parsed as Record<string, string>,
       });
       setEditing(null);
-      refresh();
+      reload();
     } catch (e2) {
       setErr(errorMessage(e2));
     } finally {
@@ -152,6 +129,7 @@ export default function ImagePricing({ readOnly = false }: { readOnly?: boolean 
           按张计价，size|quality 档位未命中时使用兜底单价。
         </p>
         {err && <ErrorAlert text={err} />}
+        {loadErr && <ErrorAlert text={`加载失败:${loadErr}`} />}
         {!readOnly && (
           <Button size="sm" variant="outline" onClick={() => edit()}>
             新增图片价目
@@ -223,7 +201,7 @@ export default function ImagePricing({ readOnly = false }: { readOnly?: boolean 
           columns={cols}
           rowKey={(r) => r.alias}
           empty="暂无图片生成价目"
-          loading={loading}
+          loading={!loaded}
         />
         <AlertDialog
           open={remove !== null}
@@ -248,7 +226,7 @@ export default function ImagePricing({ readOnly = false }: { readOnly?: boolean 
                     .deleteImagePricing(remove)
                     .then(() => {
                       setRemove(null);
-                      refresh();
+                      reload();
                     })
                     .catch((e) => setErr(errorMessage(e)));
                 }}

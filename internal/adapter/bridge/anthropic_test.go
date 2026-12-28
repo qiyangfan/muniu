@@ -309,6 +309,38 @@ func TestBridge_Prepare_参数透传与tool_choice(t *testing.T) {
 	}
 }
 
+// TestBridge_Prepare_toolChoice字符串枚举 canonical 字符串枚举形态映射(双向表补齐的行为对齐:
+// 旧实现只解对象形态,"required"→any 的工具强制语义会被静默丢弃)。
+func TestBridge_Prepare_toolChoice字符串枚举(t *testing.T) {
+	ad := newBridge(t)
+	for tc, want := range map[string]string{
+		`"auto"`:     "auto",
+		`"required"`: "any",
+		`"none"`:     "none",
+	} {
+		req, err := protocol.ParseChatRequest([]byte(
+			`{"model":"alias","max_tokens":64,"tool_choice":` + tc + `,"messages":[{"role":"user","content":"x"}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := ad.Prepare(req, "claude-sonnet-4-5", "k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body struct {
+			ToolChoice struct {
+				Type string `json:"type"`
+			} `json:"tool_choice"`
+		}
+		if err := json.Unmarshal(out.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.ToolChoice.Type != want {
+			t.Fatalf("tool_choice=%s 应映射 type=%s: %+v", tc, want, body.ToolChoice)
+		}
+	}
+}
+
 func TestBridge_RewriteResponse_标识透出(t *testing.T) {
 	ad := newBridge(t)
 	out, _, err := ad.RewriteResponse([]byte(`{

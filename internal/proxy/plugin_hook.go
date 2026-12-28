@@ -56,7 +56,7 @@ func (p *Proxy) pluginBodyHook(tw http.ResponseWriter, r *http.Request, body []b
 // parse 为协议专属解析器；applied 仅在全部复核通过后回调，用于回写调用方的请求与候选。
 func (p *Proxy) rerouteAfterBodyRewrite(tw http.ResponseWriter, r *http.Request, topo *topologySnapshot,
 	res plugin.ApplyResult, parseErrMsg string, parse func([]byte) (model string, err error),
-	applied func(model string) bool) bool {
+	applied func(model string)) bool {
 	model, err := parse(res.Body)
 	if err != nil {
 		p.writeError(tw, r, protocol.TypeBadRequest, "plugin_rejected", parseErrMsg)
@@ -78,10 +78,33 @@ func (p *Proxy) rerouteAfterBodyRewrite(tw http.ResponseWriter, r *http.Request,
 // rewriteModelHook 请求体插件钩子的整链：执行、重解析取 model、重路由复核，成功时 applied 回写。
 // 返回 failed=true 表示请求已终结。
 func (p *Proxy) rewriteModelHook(tw http.ResponseWriter, r *http.Request, topo *topologySnapshot,
-	body []byte, parseErrMsg string, parse func([]byte) (string, error), applied func(model string) bool) bool {
+	body []byte, parseErrMsg string, parse func([]byte) (string, error), applied func(model string)) bool {
 	return p.pluginBodyHook(tw, r, body, func(res plugin.ApplyResult) bool {
 		return p.rerouteAfterBodyRewrite(tw, r, topo, res, parseErrMsg, parse, applied)
 	})
+}
+
+// parsedModelHook 体改写型插件钩子的泛型收口：chat 与 images/embeddings/multimodal 的
+// 「执行插件→重解析→按最终别名重路由→白名单复核→留痕→产物回写」同构 closure 单源。
+// 协议差异收敛在 parse(产物与路由别名；T 无法约束 Model 字段，别名显式返回)；
+// applied 在全部复核通过后回写调用方的请求与候选。返回 failed=true 表示请求已终结。
+func parsedModelHook[T any](p *Proxy, tw *trackWriter, r *http.Request, topo *topologySnapshot,
+	body []byte, parseErrMsg string,
+	parse func([]byte) (*T, string, error),
+	applied func(nreq *T, model string)) bool {
+	var nreq *T
+	return p.rewriteModelHook(tw, r, topo, body, parseErrMsg,
+		func(b []byte) (string, error) {
+			parsed, model, err := parse(b)
+			if err != nil {
+				return "", err
+			}
+			nreq = parsed
+			return model, nil
+		},
+		func(model string) {
+			applied(nreq, model)
+		})
 }
 
 // markPluginModified 留痕头与审计日志：必须在改写产物重解析与重路由通过之后调用，

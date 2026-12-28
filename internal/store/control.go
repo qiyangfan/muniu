@@ -164,11 +164,11 @@ func replaceTenantsTx(ctx context.Context, tx *sql.Tx, rows []ControlTenantRecor
 		}
 		ids = append(ids, r.ID)
 	}
-	query := `UPDATE tenants SET status='disabled'`
-	args := []any(nil)
+	query := `UPDATE tenants SET status=?`
+	args := []any{StatusDisabled}
 	if len(ids) > 0 {
-		query += ` WHERE id NOT IN (` + controlPlaceholders(len(ids)) + `)` //nolint:gosec // 仅拼接 ? 占位符,值全部参数绑定
-		args = ids
+		query += ` WHERE id NOT IN (` + placeholders(len(ids)) + `)` //nolint:gosec // 仅拼接 ? 占位符,值全部参数绑定
+		args = append(args, ids...)
 	}
 	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 		return fmt.Errorf("store: 停用快照缺席租户: %w", err)
@@ -241,24 +241,10 @@ func upsertSnapshotTx(ctx context.Context, tx *sql.Tx, r ControlSnapshotRecord) 
 
 // insertAuditTx 系统审计与快照写入同事务：审计失败则快照应用一并回滚。
 func insertAuditTx(ctx context.Context, tx *sql.Tx, a AdminAudit) error {
-	if _, err := tx.ExecContext(ctx, `INSERT INTO admin_audit_log VALUES(?,?,?,?,?,?,?,?,?)`,
-		a.ID, a.RequestID, a.ActorKind, a.ActorName, a.Action, a.TargetID, a.Outcome, a.Detail,
-		a.CreatedAt); err != nil {
+	if err := insertAuditStmt(ctx, tx, a); err != nil {
 		return fmt.Errorf("store: 写控制快照审计: %w", err)
 	}
 	return nil
-}
-
-// controlPlaceholders 生成 n 个逗号分隔的 ? 占位符。
-func controlPlaceholders(n int) string {
-	if n <= 0 {
-		return ""
-	}
-	out := "?"
-	for i := 1; i < n; i++ {
-		out += ",?"
-	}
-	return out
 }
 
 // ControlCommandRow 运行时命令台账行；control 来源保留锦官幂等键，local 来源不排队。
@@ -312,12 +298,24 @@ func GetControlCommand(ctx context.Context, db *sql.DB, id string) (*ControlComm
 	return &r, nil
 }
 
-// UpdateControlCommandResult 落终态并返回影响行数。
+// ErrCommandNotPending 命令已落终态(或行已不存在),拒绝再次写终态。
+// 锦官领取超时重投为 at-least-once 语义,迟到期执行不得覆盖他者终态;
+// 当前各实例独立台账下属防御性,共享台账演进(ADR-0005)时是单写者正确性前提。
+var ErrCommandNotPending = errors.New("store: 运行时命令已非 pending")
+
+// UpdateControlCommandResult 落终态;仅 pending 行可写,其余返回 ErrCommandNotPending。
 func UpdateControlCommandResult(ctx context.Context, db *sql.DB, id, status, result, completedAt string) error {
-	_, err := db.ExecContext(ctx, `UPDATE control_commands SET status=?, result=?, completed_at=?
-		WHERE id=?`, status, result, completedAt, id)
+	res, err := db.ExecContext(ctx, `UPDATE control_commands SET status=?, result=?, completed_at=?
+		WHERE id=? AND status=?`, status, result, completedAt, id, CommandStatusPending)
 	if err != nil {
 		return fmt.Errorf("store: 更新运行时命令: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: 更新运行时命令: %w", err)
+	}
+	if n == 0 {
+		return ErrCommandNotPending
 	}
 	return nil
 }
@@ -360,19 +358,26 @@ func ListControlCommands(ctx context.Context, db *sql.DB, limit int) ([]ControlC
 	return out, rows.Err()
 }
 
-// CountControlCommandsByStatus 台账状态计数；错误返回空表。
+// ZeroCommandStats 命令台账三态零值计数:查询失败兜底与未装配投影共用,键集与
+// CountControlCommandsByStatus 成功路径一致(键集漂移即前端统计丢格)。
+// control 经同名导出转引,消费方 admin 不直接依赖本函数。
+func ZeroCommandStats() map[string]int64 {
+	return map[string]int64{CommandStatusPending: 0, CommandStatusAcked: 0, CommandStatusFailed: 0}
+}
+
+// CountControlCommandsByStatus 台账状态计数；错误返回零值表(三态键齐全)。
 func CountControlCommandsByStatus(ctx context.Context, db *sql.DB) (map[string]int64, error) {
 	rows, err := db.QueryContext(ctx, `SELECT status, COUNT(*) FROM control_commands GROUP BY status`)
 	if err != nil {
-		return map[string]int64{}, fmt.Errorf("store: 统计运行时命令: %w", err)
+		return ZeroCommandStats(), fmt.Errorf("store: 统计运行时命令: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
-	out := map[string]int64{CommandStatusPending: 0, CommandStatusAcked: 0, CommandStatusFailed: 0}
+	out := ZeroCommandStats()
 	for rows.Next() {
 		var status string
 		var n int64
 		if err := rows.Scan(&status, &n); err != nil {
-			return map[string]int64{}, fmt.Errorf("store: 扫运行时命令统计: %w", err)
+			return ZeroCommandStats(), fmt.Errorf("store: 扫运行时命令统计: %w", err)
 		}
 		out[status] = n
 	}

@@ -17,14 +17,22 @@ import (
 	"github.com/solvela/muniu/internal/store"
 )
 
+// grantPrincipalScopeTest 直调 store.PatchAdminPrincipalFields 折指针(生产零调用的
+// store.SetAdminPrincipalScope 包装已删,覆盖等价)。
+func grantPrincipalScopeTest(t *testing.T, db *sql.DB, subject, scope string, ids []string) {
+	t.Helper()
+	if err := store.PatchAdminPrincipalFields(context.Background(), db, subject,
+		store.AdminPrincipalPatch{Scope: &scope, TenantIDs: &ids}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // loginCookie 经联邦轨签出一枚真实会话 cookie,审计用例据此走已认证变更路径。
 // 首登默认 TENANT 空绑定(失败关闭);审计/管理面生命周期用例模拟存量全局管理员。
 func loginCookie(t *testing.T, db *sql.DB, h http.Handler, idp *testIdP) *http.Cookie {
 	t.Helper()
 	cookie, _ := federatedLogin(t, h, idp)
-	if err := store.SetAdminPrincipalScope(context.Background(), db, "jinguan-sub-1", "GLOBAL", nil); err != nil {
-		t.Fatal(err)
-	}
+	grantPrincipalScopeTest(t, db, "jinguan-sub-1", "GLOBAL", nil)
 	return cookie
 }
 
@@ -191,5 +199,24 @@ func TestAdminOperators_panic不得审计为成功(t *testing.T) {
 	}
 	if outcome != "error:500" {
 		t.Fatalf("panic审计为 %s", outcome)
+	}
+}
+
+// TestActorKind词表对拍 actor.kind 是审计 actor_kind 列落库词表,常量与字面值逐键锁死,
+// 常量被误改时存量审计行归因立即失配,对拍在 CI 即炸。
+func TestActorKind词表对拍(t *testing.T) {
+	got := map[string]string{
+		admin.ActorKindFederated: "",
+		admin.ActorKindToken:     "",
+		admin.ActorKindLogin:     "",
+	}
+	want := []string{"federated", "token", "login"}
+	if len(got) != len(want) {
+		t.Fatalf("词表键数应 %d, got %d", len(want), len(got))
+	}
+	for _, k := range want {
+		if _, ok := got[k]; !ok {
+			t.Fatalf("词表缺键 %q", k)
+		}
 	}
 }

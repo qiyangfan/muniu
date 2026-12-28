@@ -49,17 +49,6 @@ const providerCircuitOpenCode = "provider_circuit_open"
 // oauthLaneUnsupportedCode oauth lane 收窄的显式拒绝码:候选均为订阅渠道而入站 lane 不支持。
 const oauthLaneUnsupportedCode = "oauth_lane_unsupported"
 
-// oauthSkippedLane 收窄判定:nat 非空且非 messages 入站(responses/gemini)命中 oauth 渠道即跳过;
-// 无原生上下文时以 lane 标记兜底;chat(nat 空且无 lane 标记)与 messages 恒放行。
-func oauthSkippedLane(r *http.Request, nat *inboundNative, authModes map[string]string, provider string) bool {
-	if nat != nil {
-		return nat.proto != protocol.InboundMessages &&
-			authModes[provider] == adapter.AuthOAuth
-	}
-	return laneFrom(r) == protocol.InboundGemini &&
-		authModes[provider] == adapter.AuthOAuth
-}
-
 // Config 代理装配参数，由 New 消费，结构化形态避免参数膨胀。
 type Config struct {
 	Registry         *adapter.Registry
@@ -129,18 +118,37 @@ type Proxy struct {
 	tenantManagedMaxFlight map[string]int // 控制面 entitlements.quotas.max_inflight;按快照整体替换
 }
 
+// 出站 Transport 共用连接池常量:数据面默认出站与声明代理出站统一口径,双源字面量收敛。
+const (
+	transportKeepAlive           = 30 * time.Second
+	transportMaxIdleConns        = 256
+	transportMaxIdleConnsPerHost = 64
+	transportIdleConnTimeout     = 90 * time.Second
+)
+
+// newTransport 出站 Transport 单点:proxyURL 为 nil 走环境代理(零声明部署语义),
+// 非 nil 固定声明代理(对 env 免疫);拨号/握手超时统一取 dialTimeout。
+// ForceAttemptHTTP2 必须显式开启:自定义 DialContext 会关闭 net/http 的自动 h2 升级,
+// 上游 HTTPS 依赖多路复用。
+func newTransport(proxyURL *url.URL, dialTimeout time.Duration) *http.Transport {
+	proxy := http.ProxyFromEnvironment
+	if proxyURL != nil {
+		proxy = http.ProxyURL(proxyURL)
+	}
+	return &http.Transport{
+		Proxy:               proxy,
+		DialContext:         (&net.Dialer{Timeout: dialTimeout, KeepAlive: transportKeepAlive}).DialContext,
+		TLSHandshakeTimeout: dialTimeout,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        transportMaxIdleConns,
+		MaxIdleConnsPerHost: transportMaxIdleConnsPerHost,
+		IdleConnTimeout:     transportIdleConnTimeout,
+	}
+}
+
 // New 构造代理：路由候选按 priority 升序排序；HTTP 客户端带拨号层超时与连接池。
 func New(cfg Config) *Proxy {
-	transport := &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
-		DialContext:         (&net.Dialer{Timeout: cfg.Timeouts.Dial, KeepAlive: 30 * time.Second}).DialContext,
-		TLSHandshakeTimeout: cfg.Timeouts.Dial,
-		// 自定义 DialContext 会关闭 net/http 的自动 h2 升级，须显式开启，上游 HTTPS 依赖多路复用
-		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        256,
-		MaxIdleConnsPerHost: 64,
-		IdleConnTimeout:     90 * time.Second,
-	}
+	transport := newTransport(nil, cfg.Timeouts.Dial)
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -179,19 +187,8 @@ func New(cfg Config) *Proxy {
 		affinity:               newAffinityTable(),
 		cacheAffinity:          newCacheAffinityTable(),
 	}
-	p.topo.Store(&topologySnapshot{
-		providers:   append([]config.Provider(nil), cfg.Providers...),
-		routes:      sortRoutes(cfg.Routes),
-		pools:       cfg.Pools,
-		adapters:    initialAdapters(cfg),
-		clients:     initialClients(cfg, logger),
-		caps:        buildCaps(cfg.Capabilities),
-		nativeResps: buildNativeResps(cfg.Providers),
-		authModes:   buildAuthModes(cfg.Providers),  // 与 ReplaceTopology 同源:引导快照不落表则启动路径收窄失灵
-		quotaKinds:  buildQuotaKinds(cfg.Providers), // 同源:被动捕获判定读快照,引导路径不落表即失灵
-		quotaRevs:   buildQuotaRevisions(cfg.Providers),
-		loadedAt:    time.Now(),
-	})
+	p.topo.Store(assembleSnapshot(append([]config.Provider(nil), cfg.Providers...), cfg.Routes,
+		cfg.Pools, initialAdapters(cfg), initialClients(cfg, logger), cfg.Capabilities))
 	return p
 }
 
@@ -241,16 +238,7 @@ func ProxiedClient(raw string, dialTimeout time.Duration) (*http.Client, error) 
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("代理 URL 非法: %q(须为 http/https 绝对 URL)", redactProxyURL(raw))
 	}
-	transport := &http.Transport{
-		Proxy:               http.ProxyURL(u),
-		DialContext:         (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext,
-		TLSHandshakeTimeout: dialTimeout,
-		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        256,
-		MaxIdleConnsPerHost: 64,
-		IdleConnTimeout:     90 * time.Second,
-	}
-	return &http.Client{Transport: transport}, nil
+	return &http.Client{Transport: newTransport(u, dialTimeout)}, nil
 }
 
 // initialAdapters 启动期从装配注册表提取各 provider 的适配器，构成拓扑快照初始形态；
@@ -446,16 +434,15 @@ type chatLoopCtrl struct {
 	deadline       time.Time // 首 token 前阶段预算截止;零值=不限
 }
 
-// acquireTrial 半开试探名额;无 health 或超限返回 false(超限登记 skipCircuit)。
-func (p *Proxy) acquireTrial(provider string, st *chatLoopState) bool {
-	if p.health == nil {
-		return false
-	}
-	if !p.health.TrialAcquire(provider) {
+// acquireTrial 半开试探名额;复用 lane 侧 acquireHealthTrial 单源。无 health 恒放行
+// (零名额零开销),超限返回 false(超限登记 skipCircuit 由本函数承担)。
+func (p *Proxy) acquireTrial(provider string, st *chatLoopState) (func(), bool) {
+	release, admitted := p.acquireHealthTrial(provider)
+	if !admitted {
 		st.noteSkip(skipCircuit)
-		return false
+		return nil, false
 	}
-	return true
+	return release, true
 }
 
 // shouldRetrySameKey key 级硬错误且未提交时,换同 provider 下一把 key。
@@ -494,26 +481,23 @@ func (p *Proxy) runChatCandidates(iter failover.Iterator, lc *chatLoopCtrl, st *
 		if key == nil {
 			continue
 		}
-		if p.budgetExhausted(lc, st) {
-			p.finishBudgetExhausted(lc, st, sk)
+		if p.loopBudgetExhausted(lc.deadline, st.attempts) {
+			noteStaleIfPending(sk)
+			p.finishBudgetEnvelope(lc.tw, lc.r, st.attempts, st.last)
 			return
 		}
-		trialAcquired := p.acquireTrial(cand.Provider, st)
-		if p.health != nil && !trialAcquired {
+		releaseTrial, trialAcquired := p.acquireTrial(cand.Provider, st)
+		if !trialAcquired {
 			continue
 		}
 		st.attempts++
 		m := &meterState{
-			start: time.Now(), status: "ok", deadline: lc.deadline,
+			start: time.Now(), status: statusOK, deadline: lc.deadline,
 			priceSnapshot: lc.prices, priceSnapshotTaken: true,
 			budget: lc.budget, budgetPrices: lc.prices,
 			upstreamKeyID: key.ID,
 		}
 		p.attachQuotaCapture(m, lc.topo, cand, key)
-		var releaseTrial func()
-		if trialAcquired {
-			releaseTrial = func() { p.health.TrialRelease(cand.Provider) }
-		}
 		handled, class := runAttemptWithRelease(releaseTrial, func() (bool, failover.ErrorClass) {
 			return p.attempt(lc.tw, lc.r, lc.topo, lc.req, lc.nat, path, cand, key, m)
 		})
@@ -562,15 +546,15 @@ func (p *Proxy) rejectBeforeOutbound(tw *trackWriter, r *http.Request, nat *inbo
 	if nat == nil || nat.ineligCode == "" || path.native {
 		return false
 	}
-	// 升格拒绝未由 stick 成功服务,计数三分不缺口(评审 R3)
-	if sk.pending {
-		cacheAffinityRequests.Inc("stale")
-	}
+	// 升格拒绝未由 stick 成功服务,计数三分不缺口(评审 R3);stickState 三分计数
+	// 站点统一走 noteStaleIfPending。
+	noteStaleIfPending(sk)
 	p.upgradeIneligible(tw, r, nat)
 	return true
 }
 
-// pickChatKey 取候选 key；池内无可用 key 时登记跳过并告警，返回 nil 交循环继续。
+// pickChatKey 取候选 key；池内无可用 key 时登记跳过并统一留痕(reportPoolSkip 单点:
+// 告警+Warn 口径与 lane 侧一致),返回 nil 交循环继续。
 func (p *Proxy) pickChatKey(r *http.Request, topo *topologySnapshot, cand failover.Candidate,
 	sk *stickState, st *chatLoopState) *keypool.Key {
 	hint := ""
@@ -584,11 +568,7 @@ func (p *Proxy) pickChatKey(r *http.Request, topo *topologySnapshot, cand failov
 	}
 	// 该 provider 全部 key 冷却或禁用：跳过候选，不计错误类
 	st.noteSkip(skipOther)
-	st.pool.note(pool.Availability(time.Now()))
-	p.alerts.Emit("keypool_exhausted:"+cand.Provider, "warning",
-		"provider "+cand.Provider+" key 池不可用(全部冷却/禁用)")
-	p.logger.Warn("provider key 池不可用,跳过候选",
-		"request_id", loggingRequestID(r.Context()), "provider", cand.Provider)
+	p.reportPoolSkip(r, pool, cand.Provider, &st.pool)
 	return nil
 }
 
@@ -603,6 +583,8 @@ func chatCandidates(cands []config.Candidate) []failover.Candidate {
 
 // applyChatPreHooks 入站前置钩子：有状态粘性路由收缩候选域，或执行插件改写并重路由。
 // 直通路径一律旁路插件改写：状态请求上下文在服务端指纹无意义，原始体不得被改写过期。
+// 插件分支与 images/embeddings/multimodal 同走 parsedModelHook 公共链；chat 特有的
+// 「canonical 已改写→原始体过期」直通回落信号经 pluginModified 出参带回候选循环。
 func (p *Proxy) applyChatPreHooks(tw *trackWriter, r *http.Request, body []byte, topo *topologySnapshot,
 	nat *inboundNative, req *protocol.ChatRequest,
 	cands []config.Candidate) ([]config.Candidate, *protocol.ChatRequest, bool, bool) {
@@ -619,42 +601,22 @@ func (p *Proxy) applyChatPreHooks(tw *trackWriter, r *http.Request, body []byte,
 	}
 	// 插件请求体钩子单次执行，先于语义缓存检索：脱敏必须发生在缓存键计算之前，
 	// 敏感载荷不得进语义缓存；改写未发生不做重解析，零开销路径
-	if p.plugins == nil {
-		return cands, req, false, false
-	}
-	res, done := p.applyPlugins(tw, r, body)
-	if done {
+	modified := false
+	failed := parsedModelHook(p, tw, r, topo, body, "插件改写后的请求体不是合法请求",
+		func(b []byte) (*protocol.ChatRequest, string, error) {
+			parsed, err := protocol.ParseChatRequest(b)
+			if err != nil {
+				return nil, "", err
+			}
+			return parsed, parsed.Model, nil
+		},
+		func(nreq *protocol.ChatRequest, model string) {
+			cands, req, modified = topo.routes[model], nreq, true
+		})
+	if failed {
 		return nil, req, false, true
 	}
-	if len(res.ModifiedBy) == 0 {
-		return cands, req, false, false
-	}
-	ncands, nreq, ok := p.rerouteAfterPlugin(tw, r, topo, res)
-	if !ok {
-		return nil, req, false, true
-	}
-	p.markPluginModified(tw, r, res.ModifiedBy)
-	return ncands, nreq, true, false // 直通回落信号：canonical 已被改写，原始体过期
-}
-
-// rerouteAfterPlugin 插件改写产物重解析与重路由，含最终别名的白名单复核。
-func (p *Proxy) rerouteAfterPlugin(tw *trackWriter, r *http.Request, topo *topologySnapshot,
-	res plugin.ApplyResult) ([]config.Candidate, *protocol.ChatRequest, bool) {
-	nreq, err := protocol.ParseChatRequest(res.Body)
-	if err != nil {
-		p.writeError(tw, r, protocol.TypeBadRequest, "plugin_rejected", "插件改写后的请求体不是合法请求")
-		return nil, nil, false
-	}
-	ncands, ok := topo.routes[nreq.Model]
-	if !ok || len(ncands) == 0 {
-		p.writeError(tw, r, protocol.TypeBadRequest, "model_not_found", "模型别名不存在: "+nreq.Model)
-		return nil, nil, false
-	}
-	// key 级模型白名单闸之二：插件改写 model 后以最终出站别名为准再校验
-	if !p.enforceModelAllowlist(tw, r, nreq.Model) {
-		return nil, nil, false
-	}
-	return ncands, nreq, true
+	return cands, req, modified, false
 }
 
 // chatCacheLookup 语义缓存命中即回放并终结；未命中返回入库阶段，直通旁路情况为 nil。
@@ -696,23 +658,28 @@ type stickState struct {
 // 不得被误当 chat 参与亲和。
 func (p *Proxy) resolveStick(r *http.Request, nat *inboundNative, req *protocol.ChatRequest) stickState {
 	var sk stickState
-	affinityLane := (nat == nil && laneFrom(r) == "") || (nat != nil && nat.proto == protocol.InboundMessages)
-	if !affinityLane {
+	// 亲和参与按协议能力表(laneCaps.affinity):仅 chat/messages 两条入站 lane 参与,
+	// gemini/responses 经 proto 判定排除,不得被误当 chat 参与亲和。
+	proto := laneFrom(r)
+	if nat != nil {
+		proto = nat.proto
+	}
+	if !laneCaps[proto].affinity {
 		return sk
 	}
 	sk.id = sessionStickID(r, apiKeyIDOf(r), req)
 	if sk.id == "" {
-		cacheAffinityRequests.Inc("miss")
+		cacheAffinityRequests.Inc(affinityMiss.String())
 		return sk
 	}
 	sp, skey, status := p.cacheAffinity.lookup(sk.id, apiKeyIDOf(r), time.Now())
 	switch status {
-	case "hit":
+	case affinityHit:
 		sk.provider, sk.keyID, sk.hit, sk.found, sk.pending = sp, skey, true, true, true
-	case "stale":
-		cacheAffinityRequests.Inc("stale")
+	case affinityStale:
+		cacheAffinityRequests.Inc(affinityStale.String())
 	default:
-		cacheAffinityRequests.Inc("miss")
+		cacheAffinityRequests.Inc(affinityMiss.String())
 	}
 	return sk
 }
@@ -758,7 +725,8 @@ const (
 	skipOther                   // 非上述原因的候选跳过，如 key 池全冷却
 )
 
-// noteSkip 登记跳过因由；集合表达替代散 bool，新增跳因零分支扩展。
+// noteSkip 登记跳过因由；集合表达替代散 bool,登记(本函数+skipEnvelopes 表项)与
+// 耗尽信封(soleSkipEnvelope 查表)两侧都零分支扩展。
 func (st *chatLoopState) noteSkip(k skipKind) {
 	if st.skipped == nil {
 		st.skipped = make(map[skipKind]bool)
@@ -779,23 +747,9 @@ type chatLoopState struct {
 	pool     poolSkipTracker   // key 池不可用跳过与恢复时刻
 }
 
-// budgetExhausted 首 token 前阶段预算是否已用尽。
-func (p *Proxy) budgetExhausted(lc *chatLoopCtrl, st *chatLoopState) bool {
-	if !lc.deadline.IsZero() && !time.Now().Before(lc.deadline) {
-		return true
-	}
-	return p.timeouts.MaxAttempts > 0 && st.attempts >= p.timeouts.MaxAttempts
-}
-
-// finishBudgetExhausted 预算命中:不再发起上游调用,给 504 自解释信封。
-func (p *Proxy) finishBudgetExhausted(lc *chatLoopCtrl, st *chatLoopState, sk *stickState) {
-	if lc.tw.committed {
-		return
-	}
-	noteStaleIfPending(sk)
-	p.writeError(lc.tw, lc.r, protocol.TypeTimeout, "failover_budget_exhausted",
-		fmt.Sprintf("首 token 前换道预算已用尽(尝试 %d 次,最后错误: %s)", st.attempts, st.last))
-}
+// finishBudgetEnvelope 首 token 前阶段预算命中的统一 504 自解释信封,chat 与 lane
+// 两条候选循环共用;chat 侧 sticky stale 计数由调用方先于本调用落定。
+// (预算判定与信封成对单源:loopBudgetExhausted/finishBudgetEnvelope,见 lane.go。)
 
 // firstTokenTimeout 首 token 单次超时取 min(配置值, 阶段预算剩余),避免末次尝试越过总预算。
 func (p *Proxy) firstTokenTimeout(m *meterState) time.Duration {
@@ -920,28 +874,53 @@ func setPoolRetryAfter(w http.ResponseWriter, earliest time.Time) {
 	w.Header().Set("Retry-After", fmt.Sprintf("%d", secs))
 }
 
+// skipEnvelope 唯一跳因耗尽出口的自解释信封:typ/code 与文案模板(模板中的 %s 为
+// lane 语境词,chat 固定填 chatLaneScope,lane 域填 laneSpec.label)。
+type skipEnvelope struct {
+	typ  string
+	code string
+	msg  string
+}
+
+// skipEnvelopes 跳因信封表:新增跳因零分支扩展——登记(noteSkip)与信封各加一行表项。
+// skipOther 无具体信封(池耗尽分级信封由 writePoolExhausted 承载),不入表。
+var skipEnvelopes = map[skipKind]skipEnvelope{
+	skipBridge: {protocol.TypeBadRequest, bridgeToolUnsupportedCode,
+		"Anthropic 桥接暂不支持工具多轮对话(role=tool / tool_calls),请改用原生兼容上游或去除工具上下文"},
+	skipCircuit: {protocol.TypeUnavailable, providerCircuitOpenCode,
+		"上游渠道处于健康熔断期,请稍后重试;可为该别名配置多候选实现透明降级"},
+	skipOAuth: {protocol.TypeBadRequest, oauthLaneUnsupportedCode,
+		"该别名的候选均为 OAuth 订阅渠道,不支持%s,请为别名配置非 oauth 候选"},
+}
+
+// chatLaneScope chat/messages 域 oauth 收窄信封的 lane 语境词;lane 域由 laneSpec.label 插值。
+const chatLaneScope = "当前入站 lane(仅 chat/messages 可达)"
+
+// skipEnvelopeMsg 信封文案插值:单次替换而非 Sprintf,模板无需转义字面 %。
+func skipEnvelopeMsg(e skipEnvelope, scope string) string {
+	return strings.Replace(e.msg, "%s", scope, 1)
+}
+
+// soleSkipEnvelope 唯一跳因对应的自解释信封;无具名信封的跳因(如 skipOther)返回 false,
+// 交池耗尽分级或通用 all_candidates_failed 出口。
+func (st *chatLoopState) soleSkipEnvelope() (skipEnvelope, bool) {
+	for k := range st.skipped {
+		if e, ok := skipEnvelopes[k]; ok && st.soleSkip(k) {
+			return e, true
+		}
+	}
+	return skipEnvelope{}, false
+}
+
 func (p *Proxy) finishChatExhausted(tw *trackWriter, r *http.Request, req *protocol.ChatRequest,
 	nat *inboundNative, st *chatLoopState, sk *stickState) {
 	if tw.committed {
 		return
 	}
 	noteStaleIfPending(sk) // hit 已判定但请求未由 stick 成功服务
-	// 仅当桥接豁免是唯一的跳过原因时，返回具体提示。
-	if st.soleSkip(skipBridge) {
-		p.writeError(tw, r, protocol.TypeBadRequest, bridgeToolUnsupportedCode,
-			"Anthropic 桥接暂不支持工具多轮对话(role=tool / tool_calls),请改用原生兼容上游或去除工具上下文")
-		return
-	}
-	// 仅当健康收缩是唯一跳过原因时快速失败:零上游调用,不空走全超时链
-	if st.soleSkip(skipCircuit) {
-		p.writeError(tw, r, protocol.TypeUnavailable, providerCircuitOpenCode,
-			"上游渠道处于健康熔断期,请稍后重试;可为该别名配置多候选实现透明降级")
-		return
-	}
-	// 仅当 oauth 收窄是唯一跳过原因时显式信封:零上游调用,不伪装成供应商不可用
-	if st.soleSkip(skipOAuth) {
-		p.writeError(tw, r, protocol.TypeBadRequest, oauthLaneUnsupportedCode,
-			"该别名的候选均为 OAuth 订阅渠道,不支持当前入站 lane(仅 chat/messages 可达),请为别名配置非 oauth 候选")
+	// 唯一跳因有具名信封即快速失败:零上游调用,不空走全超时链,不伪装成供应商不可用
+	if e, ok := st.soleSkipEnvelope(); ok {
+		p.writeError(tw, r, e.typ, e.code, skipEnvelopeMsg(e, chatLaneScope))
 		return
 	}
 	if p.finishPoolExhausted(tw, r, st) {
@@ -954,21 +933,18 @@ func (p *Proxy) finishChatExhausted(tw *trackWriter, r *http.Request, req *proto
 }
 
 // finishPoolExhausted 全候选仅因 key 池不可用而跳过时按限频/不可用分级;返回是否已写响应。
-// 池跳过本身登记 skipOther，此处按「唯一登记跳因是 skipOther」判定，等价于旧散 bool 全假。
+// 池跳过本身登记 skipOther，「唯一登记跳因是 skipOther」即旧散 bool 全假的等价形态。
 func (p *Proxy) finishPoolExhausted(tw *trackWriter, r *http.Request, st *chatLoopState) bool {
-	if !st.pool.skipped || st.last != "" || !st.soleSkip(skipOther) {
+	if !st.soleSkip(skipOther) {
 		return false
 	}
-	return p.writePoolExhausted(tw, r, st.pool.earliest, st.pool.allRate)
+	return p.finishPoolExhaustedIf(tw, r, st.pool, st.last)
 }
 
 // finishChatSuccess 成功出口：健康回填、直通亲和回写、会话缓存亲和写侧与缓存入库。
 func (p *Proxy) finishChatSuccess(r *http.Request, nat *inboundNative, cand failover.Candidate,
 	key *keypool.Key, m *meterState, sk *stickState, cph *cachePhase, req *protocol.ChatRequest) {
-	if p.health != nil {
-		p.health.ProviderTraffic(cand.Provider, false) // 被动失败窗口
-		p.health.TrialResult(cand.Provider, true)      // 半开试探成功即恢复
-	}
+	p.healthLaneOutcome(cand.Provider, "") // 成功计入 total,半开试探成功即恢复(lane 同源单点)
 	p.putNativeAffinity(r, nat, cand, m)
 	// 会话缓存亲和写侧:缓存读>0(worth 闸门)才建/续粘。无条目 → 首建粘当次服务者;
 	// stick 命中 → 续期;stick 让位转原序服务 → **不改写条目**(保留原 stick,恢复即复粘)。
@@ -976,9 +952,9 @@ func (p *Proxy) finishChatSuccess(r *http.Request, nat *inboundNative, cand fail
 		p.cacheAffinity.note(sk.id, cand.Provider, key.ID, apiKeyIDOf(r))
 	}
 	if sk.hit && cand.Provider == sk.provider {
-		cacheAffinityRequests.Inc("hit")
+		cacheAffinityRequests.Inc(affinityHit.String())
 	} else if sk.hit {
-		cacheAffinityRequests.Inc("stale") // stick 不可用转原序服务
+		cacheAffinityRequests.Inc(affinityStale.String()) // stick 不可用转原序服务
 	}
 	p.storePhase(r, cph, req, cand, m, nat)
 }
@@ -1016,7 +992,7 @@ func (p *Proxy) putNativeAffinity(r *http.Request, nat *inboundNative, cand fail
 // noteStaleIfPending 请求未由 stick 成功服务即落 stale，保证三分计数每请求恰一者。
 func noteStaleIfPending(sk *stickState) {
 	if sk.pending {
-		cacheAffinityRequests.Inc("stale")
+		cacheAffinityRequests.Inc(affinityStale.String())
 	}
 }
 
@@ -1040,11 +1016,9 @@ func (st *chatLoopState) nextCandidate(p *Proxy, req *protocol.ChatRequest, cand
 	p.dropStickOnFailure(cand, sk) // 换道即清：stick 键上的失败已实证(评审 C1 契约接线)
 	if p.health != nil {
 		p.health.AliasSwitch(req.Model) // 换道率分子
-		if failover.ChannelSignal(class) {
-			p.health.ProviderTraffic(cand.Provider, true) // 只消费渠道级证据
-			p.health.TrialResult(cand.Provider, false)    // 半开试探失败回降
-		}
 	}
+	// 只消费渠道级证据,半开试探失败回降;与 lane 侧 healthLaneOutcome 同源单点
+	p.healthLaneOutcome(cand.Provider, class)
 }
 
 // returnChat 不换道终结出口：直通错误原样透传，翻译路径归一信封携带上游可读 message。
@@ -1054,7 +1028,7 @@ func (p *Proxy) returnChat(tw *trackWriter, r *http.Request, path attemptPath, c
 	noteStaleIfPending(sk)
 	if path.native && len(m.upstreamBody) > 0 {
 		// 直通错误透传：不换道类的上游错误信封原样到达客户端，零归一改写
-		p.writeUpstreamPassthrough(tw, m)
+		writeUpstreamResponse(tw, m.upstreamStatus, nil, m.upstreamCT, m.upstreamBody)
 		return
 	}
 	// 不换道直接返回，参数问题换候选也会拒：归一信封携带上游可读 message
@@ -1157,7 +1131,7 @@ func (p *Proxy) governNativeAttempt(r *http.Request, snap *topologySnapshot, req
 		return nil, ""
 	}
 	evalReq := &protocol.ChatRequest{Raw: nat.raw}
-	if nat.proto == protocol.InboundGemini && req != nil {
+	if laneCaps[nat.proto].governCanonical && req != nil {
 		evalReq = req
 	}
 	_, changes, reject := governChat(evalReq, capability, p.strictGov)

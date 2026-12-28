@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -68,7 +69,7 @@ func GetAlertDeliveryStatus(ctx context.Context, db *sql.DB) (*AlertDeliveryStat
 		FROM alert_delivery_status WHERE id=1`).
 		Scan(&failing, &st.LastEventKey, &st.LastSeverity, &st.LastSummary, &st.LastError,
 			&st.FailureCount, &failureAt, &resolvedAt, &updated)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {

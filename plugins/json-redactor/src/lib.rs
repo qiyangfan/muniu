@@ -52,21 +52,14 @@ fn init(config: &sdk::Config) -> Result<Rules, String> {
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn on_request_body(body: &[u8], rules: &Rules) -> sdk::Verdict {
-    // 宿主已校验请求体；解析失败时保留原请求。
-    let Ok(mut value) = serde_json::from_slice::<Value>(body) else {
-        return sdk::Verdict::Pass;
-    };
-    let mut modified = false;
-    for rule in &rules.0 {
-        apply_rule(&mut value, &rule.segs, &rule.op, &mut modified);
-    }
-    if !modified {
-        return sdk::Verdict::Pass;
-    }
-    match serde_json::to_vec(&value) {
-        Ok(out) => sdk::Verdict::Rewrite(out),
-        Err(_) => sdk::Verdict::Pass, // 序列化失败(不应发生):放行原请求
-    }
+    // 解析/序列化骨架收口在 sdk::rewrite_json;此处只保留规则改写本体。
+    sdk::rewrite_json(body, |value| {
+        let mut modified = false;
+        for rule in &rules.0 {
+            apply_rule(value, &rule.segs, &rule.op, &mut modified);
+        }
+        modified
+    })
 }
 
 muniu_plugin_sdk::plugin! {

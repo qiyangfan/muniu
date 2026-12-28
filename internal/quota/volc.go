@@ -33,7 +33,7 @@ type volcAFPQuerier struct {
 	accessKey string
 	secretKey string
 	endpoint  string       // 空 = 官方端点;测试注入 stub
-	client    *http.Client // 渠道出站代理 client;nil = 共享 quotaHTTP
+	client    *http.Client // 渠道出站代理 client;nil = 共享 obskit.DefaultHTTP
 }
 
 type volcAFPResp struct {
@@ -86,11 +86,13 @@ func (q *volcAFPQuerier) Query(ctx context.Context, _ string) ([]Window, error) 
 func (q *volcAFPQuerier) execute(ctx context.Context, req *http.Request) (volcAFPResp, error) {
 	cl := q.client
 	if cl == nil {
-		cl = quotaHTTP
+		cl = obskit.DefaultHTTP
 	}
 	resp, err := cl.Do(req.WithContext(ctx))
 	if err != nil {
-		return volcAFPResp{}, qerrWrap(ClassNetwork, err, "quota: volc 请求失败")
+		// 超时/网络归类单源 obskit.NewRequestError:ctx 截止归 timeout(语义修正:
+		// 此前恒归 network),与 balance 取数路径同口径。
+		return volcAFPResp{}, obskit.NewRequestError("quota", "volc 请求失败", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if err := volcStatusError(resp.StatusCode); err != nil {
@@ -102,10 +104,10 @@ func (q *volcAFPQuerier) execute(ctx context.Context, req *http.Request) (volcAF
 // volcStatusError HTTP 状态归一:401/403 为凭证类,其余非 2xx 为 HTTP 类。
 func volcStatusError(status int) error {
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
-		return qerr(ClassCredential, "quota: volc 拒绝凭证 HTTP %d", status)
+		return obskit.NewError(obskit.ClassCredential, "quota: volc 拒绝凭证 HTTP %d", status)
 	}
 	if status < 200 || status >= 300 {
-		return qerr(ClassHTTP, "quota: volc HTTP %d", status)
+		return obskit.NewError(obskit.ClassHTTP, "quota: volc HTTP %d", status)
 	}
 	return nil
 }
@@ -114,10 +116,10 @@ func volcStatusError(status int) error {
 func decodeVolcAFP(r io.Reader) (volcAFPResp, error) {
 	var body volcAFPResp
 	if err := json.NewDecoder(io.LimitReader(r, obskit.RespLimit)).Decode(&body); err != nil {
-		return volcAFPResp{}, qerr(ClassParse, "quota: volc 响应解析失败: %v", err)
+		return volcAFPResp{}, obskit.NewError(obskit.ClassParse, "quota: volc 响应解析失败: %v", err)
 	}
 	if md := body.ResponseMetadata; md != nil && md.Error != nil && md.Error.Code != "" {
-		return volcAFPResp{}, qerr(ClassUpstream, "quota: volc 错误 %s", md.Error.Code)
+		return volcAFPResp{}, obskit.NewError(obskit.ClassUpstream, "quota: volc 错误 %s", md.Error.Code)
 	}
 	return body, nil
 }
@@ -137,7 +139,7 @@ func volcAFPWindows(body volcAFPResp) ([]Window, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, qerr(ClassParse, "quota: volc 无可解析窗口(待真机 fixture)")
+		return nil, obskit.NewError(obskit.ClassParse, "quota: volc 无可解析窗口(待真机 fixture)")
 	}
 	return out, nil
 }
@@ -183,7 +185,7 @@ func (q *volcAFPQuerier) signedRequest(ctx context.Context) (*http.Request, erro
 	endpoint := q.addr() + "?" + signed.CanonicalQuery
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader([]byte("{}")))
 	if err != nil {
-		return nil, qerr(ClassParse, "quota: volc 构造请求失败: %v", err)
+		return nil, obskit.NewError(obskit.ClassParse, "quota: volc 构造请求失败: %v", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Date", signed.XDate)

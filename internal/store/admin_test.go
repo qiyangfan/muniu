@@ -4,6 +4,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -34,8 +35,10 @@ func TestTenant_CRUD(t *testing.T) {
 	if err != nil {
 		t.Fatalf("创建租户: %v", err)
 	}
-	if _, err := CreateTenant(context.Background(), db, "acme"); err == nil {
-		t.Fatal("重名租户应报错")
+	// 重名冲突必须落 ErrTenantNameExists 哨兵且为业务类错误(管理面出口映射 400 可读文案);
+	// 判定走 isUniqueViolation 结果码分类器——破坏分类器(如漏掉 2067)本断言即红。
+	if _, err := CreateTenant(context.Background(), db, "acme"); !errors.Is(err, ErrTenantNameExists) || !IsBusiness(err) {
+		t.Fatalf("重名租户应 ErrTenantNameExists 且业务类, got %v", err)
 	}
 
 	ok, err := UpdateTenant(context.Background(), db, id, UpdateTenantPatch{Status: "disabled"})

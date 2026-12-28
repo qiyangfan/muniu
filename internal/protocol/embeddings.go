@@ -32,3 +32,14 @@ func ParseEmbeddingRequest(body []byte) (*EmbeddingRequest, error) {
 	req.Raw = append(json.RawMessage(nil), body...)
 	return &req, nil
 }
+
+// EmbeddingsResponse OpenAI /v1/embeddings 响应 DTO:进程内嵌入通道(embedder 装配)的
+// 消费形态,DTO 单源协议包;字段以装配层实际消费为准,JSON tag 与 OpenAI wire 一致。
+type EmbeddingsResponse struct {
+	Data []EmbeddingItem `json:"data"`
+}
+
+// EmbeddingItem 单条向量结果,embedding 维度由上游模型决定。
+type EmbeddingItem struct {
+	Embedding []float32 `json:"embedding"`
+}

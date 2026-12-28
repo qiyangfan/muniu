@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/solvela/muniu/internal/obskit"
 )
 
 // aliyunSignForTest 测试侧独立实现的最小签名器,与实现代码互为对拍:
@@ -82,19 +84,19 @@ func TestAliyunBSS_签名对拍与余额解析(t *testing.T) {
 func TestAliyunBSS_错误码归类与缺币种(t *testing.T) {
 	cases := []struct {
 		body  string
-		class Class
+		class string
 	}{
-		{`{"Code":"SignatureDoesNotMatch","Message":"bad"}`, ClassCredential},
-		{`{"Code":"InvalidAccessKeyId.NotFound"}`, ClassCredential},
-		{`{"Code":"Forbidden.RAM"}`, ClassCredential},
-		{`{"Code":"InternalError","Message":"oops"}`, ClassUpstream},
-		{`{"Data":{"AvailableAmount":"1.00"}}`, ClassParse}, // 缺 Currency
-		{"http403带凭证码", ClassCredential},                    // 非 2xx + body Code 的真实云错误形态
+		{`{"Code":"SignatureDoesNotMatch","Message":"bad"}`, obskit.ClassCredential},
+		{`{"Code":"InvalidAccessKeyId.NotFound"}`, obskit.ClassCredential},
+		{`{"Code":"Forbidden.RAM"}`, obskit.ClassCredential},
+		{`{"Code":"InternalError","Message":"oops"}`, obskit.ClassUpstream},
+		{`{"Data":{"AvailableAmount":"1.00"}}`, obskit.ClassParse}, // 缺 Currency
+		{"http403带凭证码", obskit.ClassCredential},                    // 非 2xx + body Code 的真实云错误形态
 	}
 	for i, c := range cases {
 		status := 200
 		bodyText := c.body
-		if c.class == ClassCredential && c.body == "http403带凭证码" {
+		if c.class == obskit.ClassCredential && c.body == "http403带凭证码" {
 			status, bodyText = 403, `{"Code":"SignatureDoesNotMatch","Message":"x"}`
 		}
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -104,8 +106,8 @@ func TestAliyunBSS_错误码归类与缺币种(t *testing.T) {
 		q := &aliyunBSSQuerier{accessKey: "a", secretKey: "s", endpoint: srv.URL}
 		_, err := q.Query(context.Background(), "")
 		srv.Close()
-		var qe *QueryError
-		if !errors.As(err, &qe) || qe.Class != c.class {
+		var oe *obskit.Error
+		if !errors.As(err, &oe) || oe.Class != c.class {
 			t.Fatalf("case %d %s 应归 %s,实际 %v", i, c.body, c.class, err)
 		}
 	}

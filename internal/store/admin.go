@@ -63,14 +63,19 @@ func listTenants(ctx context.Context, db *sql.DB, ids []string) ([]Tenant, error
 	return out, rows.Err()
 }
 
+// ErrTenantNameExists 租户名唯一约束冲突哨兵,以业务类标记(管理面出口映射 400 可读文案);
+// 与 oauth 侧 ErrOAuthAccountExists 同构,判定一律 errors.Is,禁止字符串比对。
+var ErrTenantNameExists = errors.New("store: 租户名已存在")
+
 // CreateTenant 创建租户，名称唯一。
 func CreateTenant(ctx context.Context, db *sql.DB, name string) (string, error) {
 	id := uuid.NewV7().String()
 	_, err := db.ExecContext(ctx, `INSERT INTO tenants (id, name, created_at) VALUES (?,?,?)`,
 		id, name, time.Now().UTC().Format(time.RFC3339))
 	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE") {
-			return "", MarkBusiness(fmt.Errorf("store: 租户名 %q 已存在", name))
+		if isUniqueViolation(err) {
+			// 名字进消息保持可读文案;哨兵供调用方 errors.Is 与业务类出口复用
+			return "", MarkBusiness(fmt.Errorf("%w: %q", ErrTenantNameExists, name))
 		}
 		return "", fmt.Errorf("store: 创建租户: %w", err)
 	}
@@ -89,7 +94,7 @@ type UpdateTenantPatch struct {
 func UpdateTenant(ctx context.Context, db *sql.DB, id string, p UpdateTenantPatch) (bool, error) {
 	sets, args := []string{}, []any{}
 	if p.Status != "" {
-		if p.Status != "active" && p.Status != "disabled" {
+		if p.Status != StatusActive && p.Status != StatusDisabled {
 			return false, MarkBusiness(fmt.Errorf("store: status 非法 %q", p.Status))
 		}
 		sets = append(sets, "status = ?")
@@ -143,7 +148,8 @@ func APIKeyTenantByID(ctx context.Context, db *sql.DB, id string) (string, error
 // 吊销是多行操作,范围判定必须覆盖所有命中行,任一越界即整体拒绝。
 func ActiveAPIKeyTenantsByPrefix(ctx context.Context, db *sql.DB, prefix string) ([]string, error) {
 	rows, err := db.QueryContext(ctx,
-		`SELECT DISTINCT tenant_id FROM api_keys WHERE prefix=? AND status='active' ORDER BY tenant_id`, prefix)
+		`SELECT DISTINCT tenant_id FROM api_keys WHERE prefix=? AND status=? ORDER BY tenant_id`,
+		prefix, StatusActive)
 	if err != nil {
 		return nil, fmt.Errorf("store: 查 prefix 租户: %w", err)
 	}

@@ -26,7 +26,7 @@ type TranslationResult struct {
 	Proto      InboundProtocol // 入站协议标签
 	Model      string          // 路由别名，失格时经轻量解析仍可得
 	Stream     bool
-	PrevID     string // responses 专用 previous_response_id，有状态粘性路由载体；翻译路径的拒绝语义由 legacy wrapper 维持
+	PrevID     string // responses 专用 previous_response_id，有状态粘性路由载体；翻译层只提取不拒绝，拒绝语义在 proxy 路径决策
 	Fatal      error  // 结构性非法，恒 400，行为与直通无关
 	Ineligible error  // 失格标记：翻译不可服务而直通可服务，换道落翻译候选时升格 400
 }
@@ -45,18 +45,6 @@ func TranslateMessagesRequestEx(body []byte) *TranslationResult {
 		res.Fatal = err
 	}
 	return res
-}
-
-// TranslateMessagesRequest 翻译路径封装，失格即时报错，既有调用方与测试零改动。
-func TranslateMessagesRequest(body []byte) (*ChatRequest, error) {
-	res := TranslateMessagesRequestEx(body)
-	if res.Fatal != nil {
-		return nil, res.Fatal
-	}
-	if res.Ineligible != nil {
-		return nil, res.Ineligible
-	}
-	return res.Chat, nil
 }
 
 // TranslateResponsesRequestEx Responses 入站双形态翻译。
@@ -79,21 +67,6 @@ func TranslateResponsesRequestEx(body []byte) *TranslationResult {
 	return res
 }
 
-// TranslateResponsesRequest 翻译路径封装：previous_response_id 与失格维持即时拒绝，既有调用方零改动。
-func TranslateResponsesRequest(body []byte) (*ChatRequest, error) {
-	res := TranslateResponsesRequestEx(body)
-	if res.Fatal != nil {
-		return nil, res.Fatal
-	}
-	if res.Ineligible != nil {
-		return nil, res.Ineligible
-	}
-	if res.PrevID != "" {
-		return nil, &ResponsesUnsupportedError{Code: CodePreviousResponseIDUnsupported}
-	}
-	return res.Chat, nil
-}
-
 // NativeRequest 直通出站入参：客户端原始请求体与入站协议标签。
 // 适配器按标签选原生端点；Raw 仅允许经 RewriteModelInPlace 做 model 字段原位替换。
 // Stream 供流式语义不在请求体内、而由端点（URL 方法后缀）承载的协议消费，如 gemini。
@@ -103,17 +76,26 @@ type NativeRequest struct {
 	Stream bool
 }
 
-// isIneligible 机器码级失格判定，unsupported 内容类错误即直通可服务。
+// UnsupportedError 入站翻译「不支持/失格」错误的公共判型接口：三协议错误类型统一暴露
+// 机器码，失格判定不再按错误类型分裂；Gemini 的 Status 字段仅承载错误信封形态，不入接口。
+type UnsupportedError interface {
+	error
+	// UnsupportedCode 返回 snake_case 机器码，信封 code 与失格判定共用。
+	UnsupportedCode() string
+}
+
+// 编译期判型：三类型即接口全值域。
+var (
+	_ UnsupportedError = (*ResponsesUnsupportedError)(nil)
+	_ UnsupportedError = (*MessagesUnsupportedError)(nil)
+	_ UnsupportedError = (*GeminiUnsupportedError)(nil)
+)
+
+// isIneligible 机器码级失格判定，基于 UnsupportedError 接口单谓词(曾按 responses/messages
+// 与 gemini 两条类型分支分裂)：内容部件类失格码即直通可服务。
 func isIneligible(err error, code string) bool {
-	var me *MessagesUnsupportedError
-	if errors.As(err, &me) {
-		return me.Code == code
-	}
-	var re *ResponsesUnsupportedError
-	if errors.As(err, &re) {
-		return re.Code == code
-	}
-	return false
+	var ue UnsupportedError
+	return errors.As(err, &ue) && ue.UnsupportedCode() == code
 }
 
 // lightRouting 失格请求的轻量路由解析，取 model 与 stream；canonical 不可得但路由仍需。

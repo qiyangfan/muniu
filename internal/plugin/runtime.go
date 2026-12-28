@@ -19,12 +19,15 @@ import (
 
 // Options 插件装配参数，缺省项取 ResourceDefaults。
 type Options struct {
-	Name             string
-	Binary           []byte
-	Config           map[string]string
-	Enabled          bool // 注册后是否启用，管理面替换时保留原状态。
-	FailOpen         bool // true 表示调用失败放行原请求，默认 fail_closed。
-	TimeoutMs        int64
+	Name      string
+	Binary    []byte
+	Config    map[string]string
+	Enabled   bool // 注册后是否启用，管理面替换时保留原状态。
+	FailOpen  bool // true 表示调用失败放行原请求，默认 fail_closed。
+	TimeoutMs int64
+	// MemoryLimitMiB 内存上限的 MiB 声明形态；非零时经 fill 按 64KiB/页单点换算覆盖
+	// MemoryLimitPages（换算前按页域上界钳制），调用方勿自行做页换算。
+	MemoryLimitMiB   uint32
 	MemoryLimitPages uint32
 	PoolSize         int
 	IdleTTLMs        int64
@@ -36,6 +39,15 @@ type Options struct {
 // 超限直达 wazero 会 panic，见 WithMemoryLimitPages 对超页数的处置。
 func (o *Options) fill() {
 	o.TimeoutMs = clampResource(o.TimeoutMs, DefaultTimeoutMs, MaxTimeoutMs)
+	// MiB 声明单点换算为页；先按页域上界折算 MiB 上界再钳，防 uint32 乘法回绕把巨值洗成小值。
+	if o.MemoryLimitMiB > 0 {
+		const maxMiB = uint32(MaxMemoryLimitPages / memoryPagesPerMiB)
+		mib := o.MemoryLimitMiB
+		if mib > maxMiB {
+			mib = maxMiB
+		}
+		o.MemoryLimitPages = mib * memoryPagesPerMiB
+	}
 	o.MemoryLimitPages = clampResource(o.MemoryLimitPages, DefaultMemoryLimitPages, MaxMemoryLimitPages)
 	o.PoolSize = clampResource(o.PoolSize, DefaultPoolSize, MaxPoolSize)
 	// IdleTTLMs 极端值经 Duration 换算会溢出为负，回收循环静默不启动。

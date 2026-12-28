@@ -1,11 +1,12 @@
 // 用量明细按维度和时间范围聚合。
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, type UsagePoint } from "../lib/api";
 import { Button } from "../components/ui/button";
 import { ErrorAlert } from "../components/error-alert";
 import { DataList, type DataCol } from "../components/data-list";
 import { formatDateTime, formatNumber } from "../lib/datetime";
-import { fmtCredits, errorMessage } from "../lib/utils";
+import { fmtCredits } from "../lib/utils";
+import { useApiQuery } from "../lib/use-api-query";
 
 const DIMS = ["day", "key", "model", "provider"] as const;
 type Dim = (typeof DIMS)[number];
@@ -74,33 +75,26 @@ export default function Usage() {
 }
 
 function UsageReport({ dim, days }: { dim: Dim; days: RangeDays }) {
-  const [points, setPoints] = useState<UsagePoint[]>([]);
   const [keyNames, setKeyNames] = useState<Map<string, string>>(new Map());
-  const [range, setRange] = useState<{ from: Date; to: Date } | null>(null);
-  const [err, setErr] = useState("");
-  const [loaded, setLoaded] = useState(false);
+  // 展示区间按 days 派生(错误路径也保留区间说明,与旧实现一致);查询参数复用同一区间。
+  const range = useMemo(() => {
+    const to = new Date();
+    return { from: new Date(to.getTime() - days * 24 * 60 * 60 * 1000), to };
+  }, [days]);
+  const fetcher = useCallback(
+    () =>
+      api
+        .usage({ group_by: dim, from: range.from.toISOString(), to: range.to.toISOString() })
+        .then((r) => r.points),
+    [dim, range],
+  );
+  // 主读取走 useApiQuery 单源:请求序号守卫由 hook 承载,页面不再自造 cancelled flag。
+  const { data: pointsData, err, loaded } = useApiQuery(fetcher);
+  const points = pointsData ?? [];
 
   useEffect(() => {
-    // 显示查询错误，避免与零用量混淆；丢弃卸载后返回的旧请求。
+    // 密钥维度使用 ID 查询;补充拉取前缀用于显示,失败时回退到 ID(辅助读取,静默降级)。
     let cancelled = false;
-    const to = new Date();
-    const from = new Date(to.getTime() - days * 24 * 60 * 60 * 1000);
-    api
-      .usage({ group_by: dim, from: from.toISOString(), to: to.toISOString() })
-      .then((r) => {
-        if (cancelled) return;
-        setRange({ from, to });
-        setPoints(r.points);
-        setErr("");
-        setLoaded(true);
-      })
-      .catch((e) => {
-        if (cancelled) return;
-        setRange({ from, to });
-        setErr(errorMessage(e));
-        setLoaded(true);
-      });
-    // 密钥维度使用 ID 查询；补充拉取前缀用于显示，失败时回退到 ID。
     if (dim === "key") {
       api
         .listKeys()
@@ -115,7 +109,7 @@ function UsageReport({ dim, days }: { dim: Dim; days: RangeDays }) {
     return () => {
       cancelled = true;
     };
-  }, [dim, days]);
+  }, [dim]);
 
   // 密钥维度显示对应前缀；找不到时回退到完整 ID。
   const dimText = (v: string | undefined) => {
@@ -172,7 +166,8 @@ function UsageReport({ dim, days }: { dim: Dim; days: RangeDays }) {
   return (
     <>
       {err && <ErrorAlert text={`加载失败:${err}`} />}
-      {range && (
+      {/* 区间说明与加载/错误同拍出现,骨架期不显示(旧实现 range 随首次响应落位)。 */}
+      {loaded && (
         <p className="text-xs text-muted-foreground">
           统计区间:{formatDateTime(range.from)} 至 {formatDateTime(range.to)}
           ;按日统计以 UTC 零点切分(北京时间早 8 点);成本 1 credit = 十亿分之一本币。

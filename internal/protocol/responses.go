@@ -21,6 +21,9 @@ type ResponsesUnsupportedError struct{ Code string }
 
 func (e *ResponsesUnsupportedError) Error() string { return "responses: " + e.Code }
 
+// UnsupportedCode 机器码，失格判定经 UnsupportedError 接口统一取码。
+func (e *ResponsesUnsupportedError) UnsupportedCode() string { return e.Code }
+
 // respPart 是 Responses 输入中的内容部件。
 type respPart struct {
 	Type string `json:"type"`
@@ -44,22 +47,17 @@ type respItem struct {
 // contentParts 将字符串或部件数组统一为部件列表，其他 JSON 类型均拒绝。
 func (it *respItem) contentParts() ([]respPart, error) {
 	raw := it.Content
-	switch {
-	case len(raw) > 0 && raw[0] == '"':
-		var s string
-		if json.Unmarshal(raw, &s) != nil {
-			return nil, &ResponsesUnsupportedError{Code: CodeInputInvalid}
-		}
+	if s, ok := rawJSONString(raw); ok {
 		return []respPart{{Type: "input_text", Text: s}}, nil
-	case len(raw) > 0 && raw[0] == '[':
+	}
+	if len(raw) > 0 && raw[0] == '[' {
 		var parts []respPart
 		if json.Unmarshal(raw, &parts) != nil {
 			return nil, &ResponsesUnsupportedError{Code: CodeInputInvalid}
 		}
 		return parts, nil
-	default:
-		return nil, &ResponsesUnsupportedError{Code: CodeInputInvalid}
 	}
+	return nil, &ResponsesUnsupportedError{Code: CodeInputInvalid}
 }
 
 // respTool 是 Responses API 的 function 工具定义。
@@ -97,16 +95,16 @@ func translateResponsesRequest(body []byte) (*ChatRequest, string, error) {
 		return nil, "", &ResponsesUnsupportedError{Code: CodeInputInvalid}
 	}
 
-	var b strings.Builder
-	b.WriteString(`{"model":`)
-	b.Write(mustJSON(rr.Model))
-	if err := writeResponsesBody(&b, rr); err != nil {
+	// canonical 组装单源 canonicalBuilder：字段序 = stream → max_tokens → temperature →
+	// top_p → tools → tool_choice，即 wire 契约。
+	cb := &canonicalBuilder{}
+	cb.open(rr.Model)
+	if err := writeResponsesBody(cb, rr); err != nil {
 		return nil, "", err
 	}
-	b.WriteString(`}`)
 
 	// canonical JSON 经既有解析器回填 typed 字段，避免两套解析。
-	req, err := ParseChatRequest([]byte(b.String()))
+	req, err := ParseChatRequest(cb.finish())
 	if err != nil {
 		return nil, "", err
 	}
@@ -115,44 +113,30 @@ func translateResponsesRequest(body []byte) (*ChatRequest, string, error) {
 }
 
 // writeResponsesBody 追加 messages 及采样/工具相关字段，字段序即 wire 契约。
-func writeResponsesBody(b *strings.Builder, rr responsesRequest) error {
+func writeResponsesBody(cb *canonicalBuilder, rr responsesRequest) error {
 	msgs, err := responsesMessagesToChat(rr)
 	if err != nil {
 		return err
 	}
-	b.WriteString(`,"messages":[` + strings.Join(msgs, ",") + `]`)
-	writeResponsesSampling(b, &rr)
+	cb.writeMessages(msgs)
+	cb.writeSampling(samplingFields{
+		stream:         rr.Stream,
+		maxTokens:      rr.MaxOutputTokens,
+		temperature:    rr.Temperature,
+		topP:           rr.TopP,
+		maxTokensFirst: true,
+	})
 	tools, err := responsesToolsToChat(rr.Tools)
 	if err != nil {
 		return err
 	}
-	if tools != "" {
-		b.WriteString(`,"tools":` + tools)
-	}
+	cb.writeRawField("tools", tools)
 	toolChoice, err := responsesToolChoiceToChat(rr.ToolChoice)
 	if err != nil {
 		return err
 	}
-	if toolChoice != "" {
-		b.WriteString(`,"tool_choice":` + toolChoice)
-	}
+	cb.writeRawField("tool_choice", toolChoice)
 	return nil
-}
-
-// writeResponsesSampling 追加 stream 与采样参数。
-func writeResponsesSampling(b *strings.Builder, rr *responsesRequest) {
-	if rr.Stream {
-		b.WriteString(`,"stream":true`)
-	}
-	if rr.MaxOutputTokens != nil {
-		b.WriteString(`,"max_tokens":` + fmt.Sprint(*rr.MaxOutputTokens))
-	}
-	if rr.Temperature != nil {
-		b.WriteString(`,"temperature":` + fmt.Sprint(*rr.Temperature))
-	}
-	if rr.TopP != nil {
-		b.WriteString(`,"top_p":` + fmt.Sprint(*rr.TopP))
-	}
 }
 
 // pointerString 解引用可空字符串，nil 为空串。
@@ -170,11 +154,11 @@ func responsesMessagesToChat(rr responsesRequest) ([]string, error) {
 	if rr.Instructions != "" {
 		msgs = append(msgs, `{"role":"system","content":`+string(mustJSON(rr.Instructions))+`}`)
 	}
-	switch rr.Input[0] {
-	case '"': // string 快捷形态 → 单条 user 消息
+	switch {
+	case rawIsJSONString(rr.Input): // string 快捷形态 → 单条 user 消息，content 原字节保留
 		msgs = append(msgs, `{"role":"user","content":`+string(rr.Input)+`}`)
 		return msgs, nil
-	case '[':
+	case len(rr.Input) > 0 && rr.Input[0] == '[':
 		var items []respItem
 		if err := json.Unmarshal(rr.Input, &items); err != nil {
 			return nil, &ResponsesUnsupportedError{Code: CodeInputInvalid}
@@ -238,26 +222,17 @@ func respMessageToChat(it respItem) (string, error) {
 }
 
 // responsesToolsToChat 工具定义 → chat function 数组字面量；无工具时返回空串。
+// 编码单源 chatToolsJSON(canonical.go),Responses 侧差异仅在 type 校验与错误归类。
 func responsesToolsToChat(tools []respTool) (string, error) {
-	if len(tools) == 0 {
-		return "", nil
-	}
-	out := make([]map[string]any, 0, len(tools))
+	var decls []toolDecl
 	for _, tl := range tools {
 		if tl.Type != "function" {
 			return "", &ResponsesUnsupportedError{Code: CodeInputItemUnsupported}
 		}
-		fn := map[string]any{"name": tl.Name}
-		if tl.Description != "" {
-			fn["description"] = tl.Description
-		}
-		if tl.Parameters != nil {
-			fn["parameters"] = tl.Parameters
-		}
-		out = append(out, map[string]any{"type": "function", "function": fn})
+		decls = append(decls, toolDecl{Name: tl.Name, Description: tl.Description,
+			Parameters: tl.Parameters, HasParams: tl.Parameters != nil})
 	}
-	tj, _ := json.Marshal(out)
-	return string(tj), nil
+	return chatToolsJSON(decls), nil
 }
 
 // responsesToolChoiceToChat tool_choice → chat 形态字面量；缺省或 null 返回空串。
@@ -318,6 +293,29 @@ type responsesUsage struct {
 	TotalTokens         int64            `json:"total_tokens"`
 }
 
+// responsesUsageFrom canonical usage → Responses usage 单源:input/output/total 直取,
+// cached/reasoning 入 details(reasoning_tokens 已包含在 completion_tokens 中,只写明细
+// 避免重复计数);非零才带 details 键。ResponsesObjectFromChat 与流式 Complete 曾两写
+// 同款逐字段构造;nil 入参返回零值(流式 completed 恒携带 usage,零值即无上游 usage 形态)。
+func responsesUsageFrom(u *Usage) responsesUsage {
+	var out responsesUsage
+	if u == nil {
+		return out
+	}
+	out = responsesUsage{
+		InputTokens:  u.PromptTokens,
+		OutputTokens: u.CompletionTokens,
+		TotalTokens:  u.PromptTokens + u.CompletionTokens,
+	}
+	if u.CachedTokens > 0 {
+		out.InputTokensDetails = map[string]int64{"cached_tokens": u.CachedTokens}
+	}
+	if u.ReasoningTokens > 0 {
+		out.OutputTokensDetails = map[string]int64{"reasoning_tokens": u.ReasoningTokens}
+	}
+	return out
+}
+
 // ResponsesObjectFromChat 非流式：chat.completion → Responses 对象。
 // respID = "resp_" + request_id，与日志、usage_logs 的追责口径一致。
 func ResponsesObjectFromChat(chatBody []byte, respID string) ([]byte, error) {
@@ -365,19 +363,7 @@ func ResponsesObjectFromChat(chatBody []byte, respID string) ([]byte, error) {
 		"output": output,
 	}
 	if chat.Usage != nil {
-		// reasoning_tokens 已包含在 completion_tokens 中，只写入明细以避免重复计数。
-		u := responsesUsage{
-			InputTokens:  chat.Usage.PromptTokens,
-			OutputTokens: chat.Usage.CompletionTokens,
-			TotalTokens:  chat.Usage.PromptTokens + chat.Usage.CompletionTokens,
-		}
-		if chat.Usage.CachedTokens > 0 {
-			u.InputTokensDetails = map[string]int64{"cached_tokens": chat.Usage.CachedTokens}
-		}
-		if chat.Usage.ReasoningTokens > 0 {
-			u.OutputTokensDetails = map[string]int64{"reasoning_tokens": chat.Usage.ReasoningTokens}
-		}
-		resp["usage"] = u
+		resp["usage"] = responsesUsageFrom(chat.Usage)
 	}
 	return json.Marshal(resp)
 }
@@ -397,8 +383,9 @@ type toolItem struct {
 // ResponsesStreamEncoder 把上游 OpenAI 形态 SSE 帧翻译为 Responses 最小事件集。
 // 顺序不变式：created 首帧、completed 终帧、delta 只在两者之间。
 // 文本单 item，function_call 按上游内层 index 多 item 独立配对；仅消费 index 0，其余忽略。
-// 非并发安全，单请求单实例。
+// Feed 主循环/choice-0 过滤/usage 捕获单源 streambase.go;非并发安全，单请求单实例。
 type ResponsesStreamEncoder struct {
+	streamEncoderBase
 	id, model string
 	created   bool
 	msgOpen   bool
@@ -409,8 +396,6 @@ type ResponsesStreamEncoder struct {
 	reasonBuf  strings.Builder
 	tools      map[int]*toolItem
 	toolOrder  []int
-	usage      *Usage
-	done       bool
 }
 
 // NewResponsesStreamEncoder 构造，id 应传 resp_<request_id>。
@@ -470,31 +455,10 @@ func (e *ResponsesStreamEncoder) closeMessage(out *[][]byte) {
 }
 
 // Feed 消费一帧上游 OpenAI chunk(delta/usage/finish)，返回待写的 Responses 事件序列。
-// usage 恒捕获，兼容 finish 帧与独立 usage 帧；reasoning_content 经官方词汇透传
-// (openspec responses-stream-reasoning，item 形态与非流式同形)。
+// 主循环/choice-0 过滤/usage 捕获(done 后迟到 usage 同样吸收)单源 feedChunk(streambase.go);
+// reasoning_content 经官方词汇透传(openspec responses-stream-reasoning，item 形态与非流式同形)。
 func (e *ResponsesStreamEncoder) Feed(chunk []byte) [][]byte {
-	c, err := ParseStreamChunk(chunk)
-	if err != nil {
-		return nil
-	}
-	if e.done {
-		if c.Usage != nil {
-			e.usage = c.Usage
-		}
-		return nil
-	}
-	var out [][]byte
-	e.ensureCreated(&out)
-	for _, ch := range c.Choices {
-		if ch.Index != nil && *ch.Index != 0 {
-			continue // v1 仅映射首 choice，多 choice 映射未定义，防御合流错乱
-		}
-		e.feedChoice(&out, &ch)
-	}
-	if c.Usage != nil {
-		e.usage = c.Usage
-	}
-	return out
+	return feedChunk(&e.streamEncoderBase, chunk, e.ensureCreated, e.feedChoice)
 }
 
 // feedChoice 单 choice 的增量映射：推理、正文、工具调用按固定顺序处理，最后吸收 finish_reason。
@@ -613,21 +577,7 @@ func (e *ResponsesStreamEncoder) finish(out *[][]byte) {
 // Complete 终帧 response.completed，usage 恒携带，无上游 usage 时补零值，仅应调用一次。
 func (e *ResponsesStreamEncoder) Complete() []byte {
 	e.created = true
-	u := responsesUsage{}
-	if e.usage != nil {
-		// reasoning_tokens 已包含在 completion_tokens 中，只写入明细以避免重复计数。
-		u = responsesUsage{
-			InputTokens:  e.usage.PromptTokens,
-			OutputTokens: e.usage.CompletionTokens,
-			TotalTokens:  e.usage.PromptTokens + e.usage.CompletionTokens,
-		}
-		if e.usage.CachedTokens > 0 {
-			u.InputTokensDetails = map[string]int64{"cached_tokens": e.usage.CachedTokens}
-		}
-		if e.usage.ReasoningTokens > 0 {
-			u.OutputTokensDetails = map[string]int64{"reasoning_tokens": e.usage.ReasoningTokens}
-		}
-	}
+	u := responsesUsageFrom(e.usage)
 	resp := map[string]any{
 		"id": e.id, "object": "response", "status": "completed", "model": e.model, "usage": u,
 	}
@@ -678,7 +628,7 @@ func ChatFromResponsesObject(body []byte) ([]byte, error) {
 type responsesObjectAcc struct {
 	content   string
 	reasoning strings.Builder
-	calls     []chatToolCall
+	calls     []ChatToolCall
 }
 
 // add 按 item 类型累积；其余类型宁缺勿错，直接忽略。
@@ -696,7 +646,7 @@ func (a *responsesObjectAcc) add(it respOutputItem) {
 			a.reasoning.WriteString(sm.Text)
 		}
 	case "function_call":
-		a.calls = append(a.calls, newChatToolCall(len(a.calls), it.CallID, it.Name, it.Arguments))
+		a.calls = append(a.calls, NewChatToolCall(len(a.calls), it.CallID, it.Name, it.Arguments))
 	}
 }
 
@@ -728,14 +678,6 @@ type respOutputItem struct {
 	CallID    string `json:"call_id"`
 	Name      string `json:"name"`
 	Arguments string `json:"arguments"`
-}
-
-// chatToolCall/newChatToolCall 已下沉 dto.go 单源;
-// 本文件保留别名以缩小改动面。
-type chatToolCall = ChatToolCall
-
-func newChatToolCall(index int, id, name, arguments string) chatToolCall {
-	return NewChatToolCall(index, id, name, arguments)
 }
 
 // chatUsageFromResponses Responses usage → canonical usage，details 子键取 cached/reasoning。

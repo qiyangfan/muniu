@@ -1,6 +1,6 @@
 // 运行时页：控制面消费状态、共享控制只读投影、本地命令与最近日志。
 // managed 下共享控制只读；本地命令不经锦官队列，锦官不可用仍可执行。
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   api,
   type RuntimeCommand,
@@ -84,7 +84,10 @@ export default function Runtime() {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
 
+  // 请求序号守卫:刷新与命令执行后的重取并发时,慢的旧响应不覆盖新状态。
+  const seq = useRef(0);
   const load = useCallback(() => {
+    const current = ++seq.current;
     return Promise.all([
       api.runtimeStatus(),
       api.runtimeSharedControl(),
@@ -92,14 +95,21 @@ export default function Runtime() {
       api.runtimeLogs(50),
     ])
       .then(([s, sc, cmds, lg]) => {
+        if (current !== seq.current) return;
         setStatus(s);
         setShared(sc);
         setCommands(cmds);
         setLogs(lg);
         setErr("");
       })
-      .catch((e) => setErr(errorMessage(e)))
-      .finally(() => setLoaded(true));
+      .catch((e) => {
+        if (current !== seq.current) return;
+        setErr(errorMessage(e));
+      })
+      .finally(() => {
+        if (current !== seq.current) return;
+        setLoaded(true);
+      });
   }, []);
   useEffect(() => {
     void load();

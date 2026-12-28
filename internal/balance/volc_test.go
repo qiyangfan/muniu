@@ -80,16 +80,16 @@ func TestVolcBSS_容错提取与错误归类(t *testing.T) {
 	cases := []struct {
 		name  string
 		body  string
-		class Class // "" = 成功路径
+		class string // "" = 成功路径
 	}{
 		{"Result直挂余额", `{"Result":{"TotalBalance":99.5,"CurrencyCode":"CNY"}}`, ""},
 		{"列表形态", `{"Result":{"BalanceList":[{"Balance":"1.00","Currency":"CNY"}]}}`, ""},
 		// 2026-10-30 真机实证的官方形态:Result 直挂字符串 AvailableBalance + Currency(无 BalanceList 包装)
 		{"真机实证形态", `{"Result":{"AccountID":1,"ArrearsBalance":"0","AvailableBalance":"0","CashBalance":"0","CreditLimit":"0","Currency":"CNY","FreezeAmount":"0"}}`, ""},
-		{"错误凭证类", `{"ResponseMetadata":{"Error":{"Code":"InvalidCredential","Message":"x"}}}`, ClassCredential},
-		{"错误上游类", `{"ResponseMetadata":{"Error":{"Code":"InternalError"}}}`, ClassUpstream},
-		{"无余额字段", `{"Result":{"Foo":"bar"}}`, ClassParse},
-		{"缺币种", `{"Result":{"Balance":"1.00"}}`, ClassParse},
+		{"错误凭证类", `{"ResponseMetadata":{"Error":{"Code":"InvalidCredential","Message":"x"}}}`, obskit.ClassCredential},
+		{"错误上游类", `{"ResponseMetadata":{"Error":{"Code":"InternalError"}}}`, obskit.ClassUpstream},
+		{"无余额字段", `{"Result":{"Foo":"bar"}}`, obskit.ClassParse},
+		{"缺币种", `{"Result":{"Balance":"1.00"}}`, obskit.ClassParse},
 	}
 	for _, c := range cases {
 		srv, _ := captureVolc(t, c.body, 200)
@@ -104,8 +104,8 @@ func TestVolcBSS_容错提取与错误归类(t *testing.T) {
 			}
 			continue
 		}
-		var qe *QueryError
-		if !errors.As(err, &qe) || qe.Class != c.class {
+		var oe *obskit.Error
+		if !errors.As(err, &oe) || oe.Class != c.class {
 			t.Fatalf("%s 应归 %s,实际 %v", c.name, c.class, err)
 		}
 	}

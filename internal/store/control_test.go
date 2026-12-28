@@ -200,6 +200,15 @@ func TestControlCommands_幂等与状态(t *testing.T) {
 	if err != nil || got.Status != "acked" || got.Result != "purged=1" {
 		t.Fatalf("台账更新不符: %+v %v", got, err)
 	}
+	// 终态守卫:领取超时重投(at-least-once)后,迟到期执行不得覆盖已落终态;
+	// 共享台账演进(ADR-0005)下的单写者前提。
+	if err := UpdateControlCommandResult(ctx, db, "c1", "failed", "stale-run", now); !errors.Is(err, ErrCommandNotPending) {
+		t.Fatalf("终态后再更新应拒绝并返回哨兵: %v", err)
+	}
+	again, err := GetControlCommand(ctx, db, "c1")
+	if err != nil || again.Status != "acked" || again.Result != "purged=1" {
+		t.Fatalf("终态应保持原值不被覆盖: %+v %v", again, err)
+	}
 	if n, err := BumpControlCommandAttempts(ctx, db, "c1"); err != nil || n != 1 {
 		t.Fatalf("重试计数不符: %d %v", n, err)
 	}

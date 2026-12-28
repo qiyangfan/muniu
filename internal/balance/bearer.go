@@ -3,83 +3,17 @@ package balance
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
 	"github.com/solvela/muniu/internal/metering"
+	"github.com/solvela/muniu/internal/obskit"
 )
 
-// 上游余额响应体读取上限:余额端点响应极小,防御性截断防呆上游。
-const respLimit = 1 << 20
-
-// balanceHTTP 共享客户端;超时不在此设置,由评估循环统一经 ctx 注入,保证可测可关停。
-var balanceHTTP = &http.Client{}
-
-// Class 查询失败归类:决定 last_error 载荷与 balance_source_error 告警文案的区分度。
-type Class string
-
-// 失败归类常量。
-const (
-	ClassTimeout    Class = "timeout"    // ctx 截止(循环统一归此类)
-	ClassNetwork    Class = "network"    // 拨号/连接层失败
-	ClassHTTP       Class = "http"       // 非 2xx(非凭证类状态码)
-	ClassParse      Class = "parse"      // 2xx 但响应不合契约
-	ClassCredential Class = "credential" // 401/403 或云签名/权限被拒
-	ClassUpstream   Class = "upstream"   // 上游业务错误码(code != 0 等)
-)
-
-// QueryError 带归类的查询失败;评估循环经 errors.As 取 Class 写 last_error。
-// 网络层包装用 qerrWrap 保留错误链(%w),使 ctx 超时可被 errors.Is 穿透归类。
-type QueryError struct {
-	Class Class
-	Msg   string
-	err   error
-}
-
-func (e *QueryError) Error() string { return e.Msg }
-
-func (e *QueryError) Unwrap() error { return e.err }
-
-func qerr(class Class, format string, args ...any) *QueryError {
-	return &QueryError{Class: class, Msg: fmt.Sprintf(format, args...)}
-}
-
-func qerrWrap(class Class, err error, msg string) *QueryError {
-	return &QueryError{Class: class, Msg: msg + ": " + err.Error(), err: err}
-}
-
-// getJSON Bearer GET 上游并解码;json.Number 保留原始十进制形态,
-// 数值一律不经 float64(金额整数纪律在出站侧同样生效)。cl nil = 共享 balanceHTTP。
-func getJSON(ctx context.Context, cl *http.Client, endpoint, key string, out any) error {
-	if cl == nil {
-		cl = balanceHTTP
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return qerr(ClassParse, "balance: 构造请求失败: %v", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+key)
-	req.Header.Set("Accept", "application/json")
-	resp, err := cl.Do(req)
-	if err != nil {
-		return qerrWrap(ClassNetwork, err, "balance: 请求上游失败")
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return qerr(ClassCredential, "balance: 上游拒绝凭证 HTTP %d", resp.StatusCode)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return qerr(ClassHTTP, "balance: 上游 HTTP %d", resp.StatusCode)
-	}
-	dec := json.NewDecoder(io.LimitReader(resp.Body, respLimit))
-	dec.UseNumber()
-	if err := dec.Decode(out); err != nil {
-		return qerr(ClassParse, "balance: 响应解析失败: %v", err)
-	}
-	return nil
-}
+// 取数与错误信封单源 obskit:Bearer 族经 obskit.FetchJSON(kind="balance",错误消息前缀
+// 与旧实现逐字节一致),失败恒为 *obskit.Error,Class 语义与各消费方(alerting 留痕/
+// evaluateSourceError)既有口径一致;共享客户端 obskit.DefaultHTTP(与旧 balanceHTTP
+// 同为零值 &http.Client{},超时仍由评估循环统一经 ctx 注入)。
 
 // upstreamCredits 上游数值转 credit(余额币种 1e-9 刻度)。与配置侧 ParsePrice 的
 // 严格纪律不同:上游数值精度不受本仓约束,超 9 位小数截断(误差 ≤1e-9 币种单位,
@@ -92,10 +26,10 @@ func upstreamCredits(num json.Number) (int64, error) {
 	}
 	intPart, frac, hasDot := strings.Cut(s, ".")
 	if intPart == "" {
-		return 0, qerr(ClassParse, "balance: 上游数值缺整数部分 %q", num.String())
+		return 0, obskit.NewError(obskit.ClassParse, "balance: 上游数值缺整数部分 %q", num.String())
 	}
 	if !isAllDigits(intPart) || (hasDot && !isAllDigits(frac)) {
-		return 0, qerr(ClassParse, "balance: 上游数值非十进制形态 %q", num.String())
+		return 0, obskit.NewError(obskit.ClassParse, "balance: 上游数值非十进制形态 %q", num.String())
 	}
 	if len(frac) > 9 {
 		frac = frac[:9]
@@ -106,7 +40,7 @@ func upstreamCredits(num json.Number) (int64, error) {
 	}
 	credits, err := metering.ParsePrice(human)
 	if err != nil {
-		return 0, qerr(ClassParse, "balance: 上游数值越界 %q", num.String())
+		return 0, obskit.NewError(obskit.ClassParse, "balance: 上游数值越界 %q", num.String())
 	}
 	if neg {
 		credits = -credits
@@ -138,7 +72,7 @@ type deepseekResp struct {
 type bearerQuerier struct {
 	kind     string
 	endpoint string
-	client   *http.Client // 渠道出站代理 client;nil = 共享 balanceHTTP
+	client   *http.Client // 渠道出站代理 client;nil = 共享 obskit.DefaultHTTP
 }
 
 func (q *bearerQuerier) Query(ctx context.Context, key string) (Balance, error) {
@@ -150,21 +84,21 @@ func (q *bearerQuerier) Query(ctx context.Context, key string) (Balance, error) 
 	case SourceOpenrouter:
 		return q.queryOpenrouter(ctx, key)
 	default:
-		return Balance{}, qerr(ClassParse, "balance: bearerQuerier 不消费 kind %q", q.kind)
+		return Balance{}, obskit.NewError(obskit.ClassParse, "balance: bearerQuerier 不消费 kind %q", q.kind)
 	}
 }
 
 func (q *bearerQuerier) queryDeepseek(ctx context.Context, key string) (Balance, error) {
 	var resp deepseekResp
-	if err := getJSON(ctx, q.client, q.endpoint, key, &resp); err != nil {
+	if err := obskit.FetchJSON(ctx, q.client, q.endpoint, key, "bearer", "balance", &resp); err != nil {
 		return Balance{}, err
 	}
 	if len(resp.BalanceInfos) == 0 || resp.BalanceInfos[0].TotalBalance.String() == "" {
-		return Balance{}, qerr(ClassParse, "balance: deepseek 响应缺 balance_infos")
+		return Balance{}, obskit.NewError(obskit.ClassParse, "balance: deepseek 响应缺 balance_infos")
 	}
 	first := resp.BalanceInfos[0]
 	if first.Currency == "" {
-		return Balance{}, qerr(ClassParse, "balance: deepseek 响应缺 currency")
+		return Balance{}, obskit.NewError(obskit.ClassParse, "balance: deepseek 响应缺 currency")
 	}
 	credits, err := upstreamCredits(first.TotalBalance)
 	if err != nil {
@@ -185,14 +119,14 @@ type moonshotResp struct {
 
 func (q *bearerQuerier) queryMoonshot(ctx context.Context, key string) (Balance, error) {
 	var resp moonshotResp
-	if err := getJSON(ctx, q.client, q.endpoint, key, &resp); err != nil {
+	if err := obskit.FetchJSON(ctx, q.client, q.endpoint, key, "bearer", "balance", &resp); err != nil {
 		return Balance{}, err
 	}
 	if resp.Code != 0 || !resp.Status {
-		return Balance{}, qerr(ClassUpstream, "balance: moonshot 业务错误 code=%d", resp.Code)
+		return Balance{}, obskit.NewError(obskit.ClassUpstream, "balance: moonshot 业务错误 code=%d", resp.Code)
 	}
 	if resp.Data.AvailableBalance.String() == "" || resp.Data.AvailableBalance.String() == "null" {
-		return Balance{}, qerr(ClassParse, "balance: moonshot 响应缺 available_balance")
+		return Balance{}, obskit.NewError(obskit.ClassParse, "balance: moonshot 响应缺 available_balance")
 	}
 	credits, err := upstreamCredits(resp.Data.AvailableBalance)
 	if err != nil {
@@ -212,11 +146,11 @@ type openrouterResp struct {
 
 func (q *bearerQuerier) queryOpenrouter(ctx context.Context, key string) (Balance, error) {
 	var resp openrouterResp
-	if err := getJSON(ctx, q.client, q.endpoint, key, &resp); err != nil {
+	if err := obskit.FetchJSON(ctx, q.client, q.endpoint, key, "bearer", "balance", &resp); err != nil {
 		return Balance{}, err
 	}
 	if resp.Data.Usage.String() == "" || resp.Data.Usage.String() == "null" {
-		return Balance{}, qerr(ClassParse, "balance: openrouter 响应缺 usage")
+		return Balance{}, obskit.NewError(obskit.ClassParse, "balance: openrouter 响应缺 usage")
 	}
 	// Unavailable 与查询失败相区分:正常落库(NULL 余额)且不参与余额类告警。
 	if resp.Data.Limit.String() == "" || resp.Data.Limit.String() == "null" {
@@ -231,7 +165,7 @@ func (q *bearerQuerier) queryOpenrouter(ctx context.Context, key string) (Balanc
 		return Balance{}, err
 	}
 	if usage < 0 || limit < 0 {
-		return Balance{}, qerr(ClassParse, "balance: openrouter usage/limit 出现负值")
+		return Balance{}, obskit.NewError(obskit.ClassParse, "balance: openrouter usage/limit 出现负值")
 	}
 	return Balance{Credits: limit - usage, Currency: "USD"}, nil
 }
@@ -272,7 +206,7 @@ func (q *billingCompatQuerier) Query(ctx context.Context, key string) (Balance, 
 // hardLimitCredits 取订阅端点额度并做货币量级护栏。
 func (q *billingCompatQuerier) hardLimitCredits(ctx context.Context, key string) (int64, error) {
 	var sub billingSubResp
-	if err := getJSON(ctx, q.client, q.subscription, key, &sub); err != nil {
+	if err := obskit.FetchJSON(ctx, q.client, q.subscription, key, "bearer", "balance", &sub); err != nil {
 		return 0, err
 	}
 	hard, err := nonNullCredits(sub.HardLimitUSD, "balance: billing-compat 响应缺 hard_limit_usd")
@@ -281,7 +215,7 @@ func (q *billingCompatQuerier) hardLimitCredits(ctx context.Context, key string)
 	}
 	// 超过量级即判「quota 原始值」形态(one-api 关闭货币显示时金额字段实为配额数)
 	if hard > billingMaxHardCredits {
-		return 0, qerr(ClassParse,
+		return 0, obskit.NewError(obskit.ClassParse,
 			"balance: billing-compat hard_limit_usd 超出货币量级(疑为 quota 原始值形态)")
 	}
 	return hard, nil
@@ -290,7 +224,7 @@ func (q *billingCompatQuerier) hardLimitCredits(ctx context.Context, key string)
 // usageCredits 取用量端点并折算 credit。
 func (q *billingCompatQuerier) usageCredits(ctx context.Context, key string) (int64, error) {
 	var use billingUsageResp
-	if err := getJSON(ctx, q.client, q.usage, key, &use); err != nil {
+	if err := obskit.FetchJSON(ctx, q.client, q.usage, key, "bearer", "balance", &use); err != nil {
 		return 0, err
 	}
 	usageRaw, err := nonNullCredits(use.TotalUsage, "balance: billing-compat 响应缺 total_usage")
@@ -298,7 +232,7 @@ func (q *billingCompatQuerier) usageCredits(ctx context.Context, key string) (in
 		return 0, err
 	}
 	if usageRaw < 0 {
-		return 0, qerr(ClassParse, "balance: billing-compat total_usage 出现负值")
+		return 0, obskit.NewError(obskit.ClassParse, "balance: billing-compat total_usage 出现负值")
 	}
 	// total_usage 数值单位按声明币种的百分之一(OpenAI legacy 口径的分):1 分 = 1e-2 币种单位
 	// = 1e7 credit,即 usageRaw(数值×1e9)除以 100;除法精确,1e9 刻度天然整除。
@@ -308,7 +242,7 @@ func (q *billingCompatQuerier) usageCredits(ctx context.Context, key string) (in
 // nonNullCredits 缺字段(空串/字面 null)按解析失败处理,不走数值换算。
 func nonNullCredits(v json.Number, missingMsg string) (int64, error) {
 	if v.String() == "" || v.String() == "null" {
-		return 0, qerr(ClassParse, "%s", missingMsg)
+		return 0, obskit.NewError(obskit.ClassParse, "%s", missingMsg)
 	}
 	return upstreamCredits(v)
 }

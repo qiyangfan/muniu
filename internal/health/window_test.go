@@ -6,8 +6,8 @@ import (
 	"time"
 )
 
-func TestRingWindow_样本门槛与越线(t *testing.T) {
-	w := NewRingWindow(5*time.Minute, 20, 300)
+func TestFixedWindow_样本门槛与越线(t *testing.T) {
+	w := newFixedWindow(5*time.Minute, 20, 300)
 	base := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
 	// 小分母:1/3 命中率高但样本不足,不判定
 	if w.Add(3, 1, base) {
@@ -28,8 +28,8 @@ func TestRingWindow_样本门槛与越线(t *testing.T) {
 	}
 }
 
-func TestRingWindow_过窗滚动重置(t *testing.T) {
-	w := NewRingWindow(5*time.Minute, 2, 300)
+func TestFixedWindow_过窗滚动重置(t *testing.T) {
+	w := newFixedWindow(5*time.Minute, 2, 300)
 	base := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
 	_ = w.Add(10, 10, base) // 100% 越线态
 	// 过窗后重置:零样本不越线

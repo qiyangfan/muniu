@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/solvela/muniu/internal/obskit"
 )
 
 // aliyunBSS 阿里云账务 OpenAPI 端点与参数常量(RPC 形态,POST form + HMAC-SHA1 签名)。
@@ -31,7 +33,7 @@ type aliyunBSSQuerier struct {
 	accessKey string
 	secretKey string
 	endpoint  string       // 空 = 官方端点;测试注入 stub
-	client    *http.Client // 渠道出站代理 client;nil = 共享 balanceHTTP
+	client    *http.Client // 渠道出站代理 client;nil = 共享 obskit.DefaultHTTP
 }
 
 func (q *aliyunBSSQuerier) addr() string {
@@ -76,7 +78,7 @@ func (q *aliyunBSSQuerier) Query(ctx context.Context, _ string) (Balance, error)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, q.addr(),
 		strings.NewReader(form.Encode()))
 	if err != nil {
-		return Balance{}, qerr(ClassParse, "balance: aliyun 构造请求失败: %v", err)
+		return Balance{}, obskit.NewError(obskit.ClassParse, "balance: aliyun 构造请求失败: %v", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	return aliyunExecute(ctx, req, q.client)
@@ -84,16 +86,16 @@ func (q *aliyunBSSQuerier) Query(ctx context.Context, _ string) (Balance, error)
 
 func aliyunExecute(ctx context.Context, req *http.Request, cl *http.Client) (Balance, error) {
 	if cl == nil {
-		cl = balanceHTTP
+		cl = obskit.DefaultHTTP
 	}
 	resp, err := cl.Do(req)
 	if err != nil {
-		return Balance{}, qerrWrap(ClassNetwork, err, "balance: aliyun 请求失败")
+		return Balance{}, obskit.NewRequestError("balance", "aliyun 请求失败", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	bodyBytes, rerr := io.ReadAll(io.LimitReader(resp.Body, respLimit))
+	bodyBytes, rerr := io.ReadAll(io.LimitReader(resp.Body, obskit.RespLimit))
 	if rerr != nil {
-		return Balance{}, qerr(ClassParse, "balance: aliyun 响应读取失败: %v", rerr)
+		return Balance{}, obskit.NewError(obskit.ClassParse, "balance: aliyun 响应读取失败: %v", rerr)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return Balance{}, aliyunHTTPError(resp.StatusCode, bodyBytes)
@@ -106,9 +108,9 @@ func aliyunExecute(ctx context.Context, req *http.Request, cl *http.Client) (Bal
 func aliyunHTTPError(status int, bodyBytes []byte) error {
 	var errBody aliyunBSSResp
 	if jerr := json.Unmarshal(bodyBytes, &errBody); jerr == nil && errBody.Code != "" {
-		return qerr(aliyunClassOf(errBody.Code), "balance: aliyun 错误 %s", errBody.Code)
+		return obskit.NewError(aliyunClassOf(errBody.Code), "balance: aliyun 错误 %s", errBody.Code)
 	}
-	return qerr(ClassHTTP, "balance: aliyun HTTP %d", status)
+	return obskit.NewError(obskit.ClassHTTP, "balance: aliyun HTTP %d", status)
 }
 
 // aliyunBalanceOf 解析 2xx 响应体。
@@ -118,31 +120,31 @@ func aliyunBalanceOf(bodyBytes []byte) (Balance, error) {
 	dec := json.NewDecoder(bytes.NewReader(bodyBytes))
 	dec.UseNumber()
 	if err := dec.Decode(&body); err != nil {
-		return Balance{}, qerr(ClassParse, "balance: aliyun 响应解析失败: %v", err)
+		return Balance{}, obskit.NewError(obskit.ClassParse, "balance: aliyun 响应解析失败: %v", err)
 	}
 	// business 域名的现行成功惯例带 "Code":"200"+"Success":true(2026-10-30 真机实证),
 	// 与旧惯例「成功无 Code 字段」并存;错误判定只认非 200 的非空 Code。
 	if body.Code != "" && body.Code != "200" {
-		return Balance{}, qerr(aliyunClassOf(body.Code), "balance: aliyun 错误 %s", body.Code)
+		return Balance{}, obskit.NewError(aliyunClassOf(body.Code), "balance: aliyun 错误 %s", body.Code)
 	}
 	amount, err := balanceAmountOf(body.Data.AvailableAmount)
 	if err != nil {
 		return Balance{}, err
 	}
 	if body.Data.Currency == "" {
-		return Balance{}, qerr(ClassParse, "balance: aliyun 响应缺 Currency")
+		return Balance{}, obskit.NewError(obskit.ClassParse, "balance: aliyun 响应缺 Currency")
 	}
 	return Balance{Credits: amount, Currency: body.Data.Currency}, nil
 }
 
 // aliyunClassOf 错误码归类:凭证/权限类错误单独成类,与网络故障在上层区分处置文案。
-func aliyunClassOf(code string) Class {
+func aliyunClassOf(code string) string {
 	for _, marker := range []string{"Signature", "AccessKeyId", "Forbidden", "Permission", "Auth"} {
 		if strings.Contains(code, marker) {
-			return ClassCredential
+			return obskit.ClassCredential
 		}
 	}
-	return ClassUpstream
+	return obskit.ClassUpstream
 }
 
 // aliyunCanonicalQuery 参数按 key 字典序排列后 k=encode(v) 以 & 连接(签名的基准串)。
@@ -177,13 +179,13 @@ func balanceAmountOf(v any) (int64, error) {
 	switch n := v.(type) {
 	case string:
 		if n == "" {
-			return 0, qerr(ClassParse, "balance: 余额字段为空")
+			return 0, obskit.NewError(obskit.ClassParse, "balance: 余额字段为空")
 		}
 		return upstreamCredits(json.Number(n))
 	case json.Number:
 		return upstreamCredits(n)
 	default:
-		return 0, qerr(ClassParse, "balance: 余额字段缺失")
+		return 0, obskit.NewError(obskit.ClassParse, "balance: 余额字段缺失")
 	}
 }
 

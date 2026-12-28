@@ -45,9 +45,7 @@ func TestScopeMatrix_路由与主体矩阵(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetAdminPrincipalScope(ctx, d.DB, p.Subject, "TENANT", []string{t1, t2}); err != nil {
-		t.Fatal(err)
-	}
+	grantPrincipalScope(t, d.DB, p.Subject, "TENANT", []string{t1, t2})
 
 	for _, e := range adminRouteTable {
 		class := e.effectiveClass()

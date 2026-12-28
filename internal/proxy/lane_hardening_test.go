@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/solvela/muniu/internal/adapter"
+	"github.com/solvela/muniu/internal/alerting"
 	"github.com/solvela/muniu/internal/config"
 	"github.com/solvela/muniu/internal/failover"
 	"github.com/solvela/muniu/internal/keypool"
@@ -243,5 +245,74 @@ func TestRunAttemptWithRelease_panic仍释放(t *testing.T) {
 	}()
 	if !released {
 		t.Fatal("attempt panic 后释放函数未执行")
+	}
+}
+
+// ---- M2 行为对齐修复的护栏:lane 路径池耗尽必须与 chat 同口径发 keypool_exhausted 告警 ----
+
+// TestEmbeddings_池耗尽告警对齐 embeddings lane 全候选因 key 池不可用跳过时,
+// alerts 收到 keypool_exhausted 事件(chat 侧既有口径),响应按池分级收 503。
+func TestEmbeddings_池耗尽告警对齐(t *testing.T) {
+	var hits atomic.Int64
+	var eventKeys atomic.Value
+	eventKeys.Store([]string{})
+	rec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		b, _ := io.ReadAll(r.Body)
+		var payload struct {
+			Event string `json:"event"`
+		}
+		_ = json.Unmarshal(b, &payload)
+		prev, _ := eventKeys.Load().([]string)
+		eventKeys.Store(append(prev, payload.Event))
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(rec.Close)
+
+	reg := adapter.NewRegistry()
+	reg.Register("pe", adapter.NewOpenAI("http://127.0.0.1:1", ""))
+	p := New(Config{
+		Registry: reg,
+		Routes: map[string][]config.Candidate{
+			"alias-e": {{Provider: "pe", Model: "emb-a", Priority: 0}},
+		},
+		// 空池:Pick 恒 nil,全候选因池不可用跳过
+		Pools: map[string]*keypool.Pool{"pe": keypool.NewPool(nil)},
+		Alerts: alerting.New(alerting.Options{
+			WebhookURL: rec.URL, Backoff: []time.Duration{time.Millisecond},
+			Logger: laneTestLogger(),
+		}),
+		Logger: laneTestLogger(),
+	})
+	ts := httptest.NewServer(p.HandlerEmbeddings())
+	t.Cleanup(ts.Close)
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL+"/v1/embeddings",
+		strings.NewReader(`{"model":"alias-e","input":"hi"}`))
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusServiceUnavailable && res.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("池耗尽应按分级收 429/503,实际 %d: %s", res.StatusCode, b)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && hits.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if hits.Load() == 0 {
+		t.Fatal("lane 池耗尽应触发 keypool_exhausted 告警(与 chat 同口径)")
+	}
+	keys, _ := eventKeys.Load().([]string)
+	found := false
+	for _, k := range keys {
+		if strings.HasPrefix(k, "keypool_exhausted:pe") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("告警事件键不符: %v", keys)
 	}
 }

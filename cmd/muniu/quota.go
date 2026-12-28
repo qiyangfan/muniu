@@ -1,6 +1,7 @@
 // 额度观测与策略投影装配(ADR-0029):quota 源声明驱动的评估循环、观测入池回调、
-// 策略投影(least_used 归因消耗 / remaining 余额代理)周期刷新。未声明渠道零查询/零落库;
-// 源与策略随当前拓扑热替换,池引用经 proxyRef 回调时刻解析,新池即得对应 kind 档案与投影。
+// 策略投影(least_used 归因消耗 / remaining 余额代理)周期刷新。未声明渠道零查询/零落库/
+// 零 goroutine;源与策略随当前拓扑热替换,池引用经 proxyRef 回调时刻解析,新池即得对应
+// kind 档案与投影。
 package main
 
 import (
@@ -27,11 +28,16 @@ import (
 // 双查询(归因聚合/余额快照)每渠道各一条 SQL,开销可忽略。
 const projectionRefreshInterval = 5 * time.Minute
 
-// newQuotaService 额度观测评估循环装配:启动时校验配置源并 fail-fast 缺少的 AK/SK;
-// 运行时 binding 每轮从 proxy 当前拓扑与池快照生成,故 SIGHUP/控制面热替换新增/删除
-// 渠道与 key 即时生效。无额度声明时 Sources 为空,循环不发上游请求/不落库。
+// newQuotaService 额度观测评估循环装配:声明制零 goroutine——无任何渠道声明额度源
+// (含 claude-oauth 被动捕获,其档案持久化同样依赖服务循环)时返回 nil,不构造 Service
+// (内部 1h ticker 空转亦不产生),与 startOAuthRefresher/newHealthManager/newBalanceService
+// 显式 nil 同形。启动时校验配置源并 fail-fast 缺少的 AK/SK;运行时 binding 每轮从 proxy
+// 当前拓扑与池快照生成,故 SIGHUP/控制面热替换新增/删除渠道与 key 即时生效。
 func newQuotaService(cfg *config.Config, db *sql.DB,
 	logger *slog.Logger, proxyRef func() *proxy.Proxy) (*quota.Service, error) {
+	if !quotaDeclared(cfg.Providers) {
+		return nil, nil
+	}
 	for _, provider := range cfg.Providers {
 		if err := validateQuotaProvider(provider); err != nil {
 			return nil, err
@@ -46,6 +52,16 @@ func newQuotaService(cfg *config.Config, db *sql.DB,
 	})
 	logger.Info("额度观测已启用")
 	return svc, nil
+}
+
+// quotaDeclared 是否存在任一渠道额度源声明(未声明/none 不计入)。
+func quotaDeclared(providers []config.Provider) bool {
+	for _, p := range providers {
+		if p.Quota != nil && p.Quota.Kind != "" && p.Quota.Kind != config.QuotaKindNone {
+			return true
+		}
+	}
+	return false
 }
 
 // validateQuotaProvider 对静态声明做启动期凭据/构造预检;动态快照每次 binding 再校验。
@@ -365,13 +381,13 @@ func newQuotaRuntime(ctx context.Context, cfg *config.Config, db *sql.DB, logger
 	if err != nil {
 		return nil, nil, err
 	}
-	if svc != nil {
-		serviceHolder.Store(svc)
-	}
+	// Store(nil) 合法:被动捕获侧 Load 后自判 nil,ObservePassive 亦 nil 接收器安全,
+	// 无需在此预判(原恒真判 nil 已删)。
+	serviceHolder.Store(svc)
 	headerObserver := quotaHeaderObserver(&proxyHolder, &serviceHolder, logger)
 	ready := func(px *proxy.Proxy) {
 		proxyHolder.Store(px)
-		if svc != nil {
+		if svc != nil { // nil = 无任何额度声明:不 Start,零 goroutine(评估循环+被动持久化消费者都不启动)
 			svc.Start(ctx)
 		}
 	}

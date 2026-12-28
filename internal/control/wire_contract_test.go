@@ -20,7 +20,10 @@ type wireContract struct {
 	Paths           map[string]map[string]any `yaml:"paths"`
 	Components      struct {
 		Schemas map[string]struct {
-			Required []string `yaml:"required"`
+			Required   []string `yaml:"required"`
+			Properties map[string]struct {
+				Enum []string `yaml:"enum"`
+			} `yaml:"properties"`
 		} `yaml:"schemas"`
 	} `yaml:"components"`
 }
@@ -99,5 +102,64 @@ func TestWireContract_关键必填字段(t *testing.T) {
 				t.Fatalf("schema %s 缺少必填字段 %s", schema, f)
 			}
 		}
+	}
+}
+
+// TestWireContract_状态值域对拍 X-01 已冻结的 wire 值域与代码常量逐键锁死:
+// 常量误改或契约值域扩收任一侧漂移都在 CI 即炸,而非等跨服务回执失配。
+func TestWireContract_状态值域对拍(t *testing.T) {
+	c := loadWireContract(t)
+	cases := []struct {
+		schema string
+		want   []string
+	}{
+		{"HealthEvent", []string{WireHealthUp, WireHealthDegraded}},
+		{"AckRequest", []string{WireAckSucceeded, WireAckFailed}},
+	}
+	for _, tc := range cases {
+		entry, ok := c.Components.Schemas[tc.schema]
+		if !ok {
+			t.Fatalf("契约缺少 schema %s", tc.schema)
+		}
+		prop, ok := entry.Properties["status"]
+		if !ok {
+			t.Fatalf("schema %s 缺少 status 值域声明", tc.schema)
+		}
+		set := map[string]bool{}
+		for _, v := range prop.Enum {
+			set[v] = true
+		}
+		if len(set) != len(tc.want) {
+			t.Fatalf("schema %s status 值域键数应 %d, got %d (%v)", tc.schema, len(tc.want), len(prop.Enum), prop.Enum)
+		}
+		for _, w := range tc.want {
+			if !set[w] {
+				t.Fatalf("schema %s status 值域不含常量 %q (契约=%v)", tc.schema, w, prop.Enum)
+			}
+		}
+	}
+}
+
+// TestRegistrationState词表对拍 注册状态词表与 X-01 wire 健康值域是两套词表:
+// 本地对拍锁死词表键值,防止误把 wire 值域当本地状态写入。
+func TestRegistrationState词表对拍(t *testing.T) {
+	got := map[string]string{
+		RegStateStarting: "",
+		RegStateOK:       "",
+		RegStateDegraded: "",
+		RegStateDisabled: "",
+	}
+	want := []string{"starting", "ok", "degraded", "disabled"}
+	if len(got) != len(want) {
+		t.Fatalf("词表键数应 %d, got %d", len(want), len(got))
+	}
+	for _, k := range want {
+		if _, ok := got[k]; !ok {
+			t.Fatalf("词表缺键 %q", k)
+		}
+	}
+	// 两套词表不得混用:wire 值域是大写形态,与本地状态词表无交集
+	if WireHealthUp == RegStateOK || WireHealthDegraded == RegStateDegraded {
+		t.Fatal("wire 健康值域与注册状态词表混同")
 	}
 }

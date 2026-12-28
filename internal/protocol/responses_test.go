@@ -13,6 +13,21 @@ import (
 //go:embed testdata/responses/*.json
 var testdataFS embed.FS
 
+// translateResponses 测试辅助:Ex 双形态归并为旧翻译路径的 error 语义(Fatal/Ineligible 皆报错)。
+// legacy wrapper(TranslateResponsesRequest,含 previous_response_id 即时拒绝)已拆除;
+// prevID 的拒绝语义移交 proxy 路径决策,协议层覆盖改为断言 Ex 提取透出。
+func translateResponses(t *testing.T, body []byte) (*ChatRequest, error) {
+	t.Helper()
+	res := TranslateResponsesRequestEx(body)
+	switch {
+	case res.Fatal != nil:
+		return nil, res.Fatal
+	case res.Ineligible != nil:
+		return nil, res.Ineligible
+	}
+	return res.Chat, nil
+}
+
 // respReq 构造合法基线请求，测试按字段覆盖。
 func respReq(t *testing.T, patch string) []byte {
 	t.Helper()
@@ -39,7 +54,7 @@ func TestTranslateResponsesRequest_合法映射(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			req, err := TranslateResponsesRequest(respReq(t, c.patch))
+			req, err := translateResponses(t, respReq(t, c.patch))
 			if err != nil {
 				t.Fatalf("意外报错: %v", err)
 			}
@@ -61,7 +76,7 @@ func TestTranslateResponsesRequest_官方快捷形态(t *testing.T) {
 	typed := `{"model":"alias-a","input":[{"type":"message","role":"user","content":"你好"}],"stream":false}`
 	parts := `{"model":"alias-a","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"你好"}]}],"stream":false}`
 	for _, body := range []string{shortcut, typed} {
-		req, err := TranslateResponsesRequest([]byte(body))
+		req, err := translateResponses(t, []byte(body))
 		if err != nil {
 			t.Fatalf("官方快捷形态应放行(%s): %v", body, err)
 		}
@@ -70,9 +85,9 @@ func TestTranslateResponsesRequest_官方快捷形态(t *testing.T) {
 		}
 	}
 	// 对拍：快捷/显式 type/部件数组三形态 canonical 逐字节一致
-	reqS, errS := TranslateResponsesRequest([]byte(shortcut))
-	reqT, errT := TranslateResponsesRequest([]byte(typed))
-	reqP, errP := TranslateResponsesRequest([]byte(parts))
+	reqS, errS := translateResponses(t, []byte(shortcut))
+	reqT, errT := translateResponses(t, []byte(typed))
+	reqP, errP := translateResponses(t, []byte(parts))
 	if errS != nil || errT != nil || errP != nil {
 		t.Fatalf("三形态均应翻译成功: %v %v %v", errS, errT, errP)
 	}
@@ -94,7 +109,7 @@ func TestTranslateResponsesRequest_官方快捷形态(t *testing.T) {
 	}
 	for _, c := range rejects {
 		t.Run(c.name, func(t *testing.T) {
-			_, err := TranslateResponsesRequest([]byte(c.body))
+			_, err := translateResponses(t, []byte(c.body))
 			var re *ResponsesUnsupportedError
 			if !errors.As(err, &re) || re.Code != c.code {
 				t.Fatalf("应拒绝且 code=%s: %v", c.code, err)
@@ -109,14 +124,14 @@ func TestTranslateResponsesRequest_危险字段与非法输入(t *testing.T) {
 		patch string
 		code  string
 	}{
-		{"previous_response_id", `"previous_response_id":"resp_x"`, "previous_response_id_unsupported"},
+		// previous_response_id 不在翻译层拒绝(Ex 只提取,拒绝在 proxy 路径决策,legacy wrapper 已拆除)
 		{"background", `"background":true`, "background_unsupported"},
 		{"不支持的input项", `"input":[{"type":"input_image","image_url":"x"}]`, "input_item_unsupported"},
 		{"不支持的content part", `"input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"x"}]}]`, "input_item_unsupported"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			_, err := TranslateResponsesRequest(respReq(t, c.patch))
+			_, err := translateResponses(t, respReq(t, c.patch))
 			if err == nil {
 				t.Fatalf("应拒绝: %s", c.name)
 			}
@@ -127,13 +142,13 @@ func TestTranslateResponsesRequest_危险字段与非法输入(t *testing.T) {
 		})
 	}
 	// input 缺失
-	if _, err := TranslateResponsesRequest([]byte(`{"model":"m"}`)); err == nil {
+	if _, err := translateResponses(t, []byte(`{"model":"m"}`)); err == nil {
 		t.Fatal("缺失 input 应拒绝")
 	}
 }
 
 func TestTranslateResponsesRequest_参数透传与stream(t *testing.T) {
-	req, err := TranslateResponsesRequest(respReq(t, `"stream":true,"max_output_tokens":64,"temperature":0.2,"top_p":0.9,"tool_choice":"auto","tools":[{"type":"function","name":"f"}]`))
+	req, err := translateResponses(t, respReq(t, `"stream":true,"max_output_tokens":64,"temperature":0.2,"top_p":0.9,"tool_choice":"auto","tools":[{"type":"function","name":"f"}]`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,6 +171,29 @@ func TestTranslateResponsesRequest_参数透传与stream(t *testing.T) {
 	}
 	if strings.Contains(string(req.Raw), "instructions") || strings.Contains(string(req.Raw), "max_output_tokens") {
 		t.Fatalf("instructions/max_output_tokens 不得残留于 canonical: %s", req.Raw)
+	}
+}
+
+// TestTranslateResponsesRequest_maxTokens防御 max_output_tokens=0/负值不进 canonical,
+// 与 anthropic/gemini 入站的 >0 防御同缝(共享 builder 后单点生效);否则 0 会直传上游。
+// 突变自检:移除 writeMaxTokens 的 >0 守卫,本用例显红。
+func TestTranslateResponsesRequest_maxTokens防御(t *testing.T) {
+	for _, patch := range []string{`"max_output_tokens":0`, `"max_output_tokens":-5`} {
+		req, err := translateResponses(t, respReq(t, patch))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(req.Raw), "max_tokens") {
+			t.Fatalf("max_output_tokens=%s 不得写出 max_tokens: %s", patch, req.Raw)
+		}
+	}
+	// 正值照常透传,防御不误伤
+	req, err := translateResponses(t, respReq(t, `"max_output_tokens":64`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(req.Raw), `"max_tokens":64`) {
+		t.Fatalf("正值 max_output_tokens 应透传: %s", req.Raw)
 	}
 }
 
@@ -295,7 +333,7 @@ func TestResponsesFixtures_翻译样例(t *testing.T) {
 	if err := json.Unmarshal(raw, &fx); err != nil {
 		t.Fatal(err)
 	}
-	req, err := TranslateResponsesRequest(fx.Inbound)
+	req, err := translateResponses(t, fx.Inbound)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +358,7 @@ func TestResponsesFixtures_翻译样例(t *testing.T) {
 
 func TestTranslateResponsesRequest_toolChoice具名与instructions置前(t *testing.T) {
 	// 具名形态中的 type 字段始终存在。
-	req, err := TranslateResponsesRequest(respReq(t, `"tool_choice":{"type":"function","name":"f"}`))
+	req, err := translateResponses(t, respReq(t, `"tool_choice":{"type":"function","name":"f"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,11 +367,11 @@ func TestTranslateResponsesRequest_toolChoice具名与instructions置前(t *test
 		t.Fatalf("具名 tool_choice 应移入 function: %s", req.Raw)
 	}
 	// 不支持的 tool_choice 对象形态显式拒绝，非静默透传
-	if _, err := TranslateResponsesRequest(respReq(t, `"tool_choice":{"type":"allowed_tools","mode":"auto"}`)); err == nil {
+	if _, err := translateResponses(t, respReq(t, `"tool_choice":{"type":"allowed_tools","mode":"auto"}`)); err == nil {
 		t.Fatal("allowed_tools 应显式拒绝")
 	}
 	// instructions 置前：system 必须是 messages 首元素，顺序断言而非仅存在性
-	req, err = TranslateResponsesRequest(respReq(t, `"instructions":"be nice"`))
+	req, err = translateResponses(t, respReq(t, `"instructions":"be nice"`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -400,8 +438,8 @@ func TestResponsesStreamEncoder_并行工具项(t *testing.T) {
 }
 
 // TestTranslateResponsesRequest_原始体保留与状态提取 直通双形态：失格如 input_image
-// 降级为失格标记而非 error；previous_response_id 改为提取供粘性路由判定，
-// 翻译路径的拒绝语义由 legacy wrapper 维持；原始体逐字节保留。
+// 降级为失格标记而非 error；previous_response_id 改为提取供粘性路由判定(拒绝语义移交
+// proxy 路径决策,legacy wrapper 已拆除)；原始体逐字节保留。
 func TestTranslateResponsesRequest_原始体保留与状态提取(t *testing.T) {
 	raw := []byte(`{"model":"gpt-x","stream":true,"previous_response_id":"resp_1",` +
 		`"input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,xx"}]}]}`)
@@ -433,17 +471,10 @@ func TestTranslateResponsesRequest_原始体保留与状态提取(t *testing.T) 
 		t.Fatalf("原始体必须逐字节保留: %s", resPrev.Raw)
 	}
 
-	// legacy wrapper 维持拒绝清单零改动
-	if _, err := TranslateResponsesRequest(raw); err == nil {
-		t.Fatal("legacy: 失格应报错")
-	}
-	_, err := TranslateResponsesRequest(rawPrev)
-	var le *ResponsesUnsupportedError
-	if !errors.As(err, &le) || le.Code != CodePreviousResponseIDUnsupported {
-		t.Fatalf("legacy: previous_response_id 应维持拒绝: %v", err)
-	}
-	if _, err := TranslateResponsesRequest([]byte(`{"model":"m","background":true,"input":"x"}`)); err == nil {
-		t.Fatal("legacy: background 应维持拒绝")
+	// wrapper 已拆除:prevID 即时拒绝的覆盖等价物 = Ex 提取透出(上方断言)+
+	// 失格经 Ineligible 通道保持机器码(上方断言);background 仍为 Fatal,与 wrapper 无关
+	if r := TranslateResponsesRequestEx([]byte(`{"model":"m","background":true,"input":"x"}`)); r.Fatal == nil {
+		t.Fatal("background 应维持 Fatal 拒绝")
 	}
 }
 

@@ -142,18 +142,15 @@ func aliasHasNative(snap *topologySnapshot, proto protocol.InboundProtocol, cand
 }
 
 // upgradeIneligible 惰性拒绝升格：翻译路径实际被需要时，在该尝试出站前升格为既有 400 信封，
-// 文案与形态同翻译期拒绝保持一致。
-// 信封走 writer 直通模式恒等写出，绕开协议 wrapper 的反向映射，形态保真。
+// 文案与形态同翻译期拒绝保持一致。信封走 writer 直通模式恒等写出，绕开协议 wrapper 的反向
+// 映射，形态保真。协议形态差异按能力表分发(lane_caps.go),无表项协议走通用归一信封。
 func (p *Proxy) upgradeIneligible(w http.ResponseWriter, r *http.Request, nat *inboundNative) {
 	if pw, ok := w.(pathModeWriter); ok {
 		pw.setNativeMode(true)
 	}
-	switch nat.proto {
-	case protocol.InboundMessages:
-		writeMessagesError(w, http.StatusBadRequest, "invalid_request_error", nat.ineligMsg)
-	case protocol.InboundGemini:
-		writeGeminiError(w, http.StatusBadRequest, 400, nat.ineligMsg, "INVALID_ARGUMENT", nat.ineligCode)
-	default:
-		p.writeError(w, r, protocol.TypeBadRequest, nat.ineligCode, nat.ineligMsg)
+	if up := laneCaps[nat.proto].upgradeIneligible; up != nil {
+		up(p, w, r, nat)
+		return
 	}
+	p.writeError(w, r, protocol.TypeBadRequest, nat.ineligCode, nat.ineligMsg)
 }

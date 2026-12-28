@@ -10,6 +10,7 @@ import (
 	"github.com/solvela/muniu/internal/control"
 	"github.com/solvela/muniu/internal/plugin"
 	"github.com/solvela/muniu/internal/proxy"
+	"github.com/solvela/muniu/internal/store"
 	"github.com/solvela/muniu/internal/version"
 )
 
@@ -20,13 +21,9 @@ func newServiceProjection(db *sql.DB, rt *control.Runtime, cfg *config.Config, p
 		if err := db.PingContext(ctx); err != nil {
 			return nil, err
 		}
-		var tenants, keys, oauthAccounts, cacheEntries int64
-		if err := db.QueryRowContext(ctx, `SELECT
-			(SELECT COUNT(*) FROM tenants),
-			(SELECT COUNT(*) FROM api_keys WHERE status='active'),
-			(SELECT COUNT(*) FROM oauth_accounts),
-			(SELECT COUNT(*) FROM semantic_cache)`).
-			Scan(&tenants, &keys, &oauthAccounts, &cacheEntries); err != nil {
+		// 域计数单源 store.ServiceProjectionCounts(active key 过滤等语义不在装配层复写)。
+		counts, err := store.ServiceProjectionCounts(ctx, db)
+		if err != nil {
 			return nil, err
 		}
 		providers, _ := px.Topology()
@@ -43,8 +40,9 @@ func newServiceProjection(db *sql.DB, rt *control.Runtime, cfg *config.Config, p
 				"uptime_seconds": int64(time.Since(started).Seconds()),
 			},
 			"domain": map[string]any{
-				"tenants": tenants, "api_keys": keys, "oauth_accounts": oauthAccounts,
-				"plugins": len(plugins.List()), "semantic_cache_entries": cacheEntries,
+				"tenants": counts.Tenants, "api_keys": counts.ActiveAPIKeys,
+				"oauth_accounts": counts.OAuthAccounts,
+				"plugins":        len(plugins.List()), "semantic_cache_entries": counts.CacheEntries,
 				"providers": len(providers), "model_routes": effectiveRouteCount(cfg, rt.LastSnapshot()),
 			},
 			"control": map[string]any{

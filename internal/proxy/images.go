@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"context"
 	"io"
 	"net/http"
 	"sync/atomic"
@@ -16,6 +15,10 @@ import (
 	"github.com/solvela/muniu/internal/protocol"
 )
 
+// maxImageRequestBody images 请求体上限 4MiB,同步生成的 prompt 载荷远小于 chat。
+const maxImageRequestBody = 4 << 20
+
+// maxImageResponse images 响应体上限 64MiB,超限或中断不交付半包(ADR-0016)。
 const maxImageResponse = 64 << 20
 
 // HandlerImages 同步生成不进入 chat 翻译或语义缓存。
@@ -29,7 +32,7 @@ func (p *Proxy) handleImages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	body, err := io.ReadAll(http.MaxBytesReader(tw, r.Body, 4<<20))
+	body, err := io.ReadAll(http.MaxBytesReader(tw, r.Body, maxImageRequestBody))
 	if err != nil {
 		p.writeError(tw, r, protocol.TypeBadRequest, "bad_request", "请求体过大或不可读")
 		return
@@ -60,23 +63,20 @@ func (p *Proxy) handleImages(w http.ResponseWriter, r *http.Request) {
 	p.runImageCandidates(tw, r, topo, req, cands, cost, currency)
 }
 
-// imagePluginHook 插件改写钩子：与 chat/embeddings 同走 rewriteModelHook 公共链——
+// imagePluginHook 插件改写钩子：与 chat/embeddings 同走 parsedModelHook 公共链——
 // 改写产物重解析、按最终别名重路由并复核白名单后留痕，回写请求与候选。
 func (p *Proxy) imagePluginHook(tw *trackWriter, r *http.Request, topo *topologySnapshot, body []byte,
 	req *protocol.ImageRequest, cands []config.Candidate) (*protocol.ImageRequest, []config.Candidate, bool) {
-	var nreq *protocol.ImageRequest
-	failed := p.rewriteModelHook(tw, r, topo, body, "插件改写后请求非法",
-		func(body []byte) (string, error) {
-			parsed, err := protocol.ParseImageRequest(body)
+	failed := parsedModelHook(p, tw, r, topo, body, "插件改写后请求非法",
+		func(b []byte) (*protocol.ImageRequest, string, error) {
+			parsed, err := protocol.ParseImageRequest(b)
 			if err != nil {
-				return "", err
+				return nil, "", err
 			}
-			nreq = parsed
-			return parsed.Model, nil
+			return parsed, parsed.Model, nil
 		},
-		func(model string) bool {
+		func(nreq *protocol.ImageRequest, model string) {
 			req, cands = nreq, topo.routes[model]
-			return true
 		})
 	return req, cands, failed
 }
@@ -119,7 +119,7 @@ func (p *Proxy) runImageCandidates(tw *trackWriter, r *http.Request, topo *topol
 
 // imageFail 统一失败出口：落分类并终结请求。
 func imageFail(m *meterState, c failover.ErrorClass) (bool, failover.ErrorClass) {
-	m.status, m.class = "error", c
+	m.status, m.class = statusError, c
 	return true, c
 }
 
@@ -137,35 +137,31 @@ func (p *Proxy) attemptImages(w http.ResponseWriter, r *http.Request, topo *topo
 		p.writeError(w, r, protocol.TypeBadRequest, "bad_request", "出站请求构造失败")
 		return imageFail(m, failover.ClassBadRequest)
 	}
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	var fired atomic.Bool
-	timer := time.AfterFunc(p.firstTokenTimeout(m), func() { fired.Store(true); cancel() })
-	defer timer.Stop()
-	upReq, err := p.outboundRequest(r, ctx, out)
-	if err != nil {
-		return imageFail(m, failover.ClassUnknown)
+	// images 出站构造失败不写信封直接归类,与翻译路径的信封语义差异经 startFailure 注入。
+	iss := p.issueUpstream(w, r, upstream, out, m, nil,
+		func() (bool, failover.ErrorClass) { return imageFail(m, failover.ClassUnknown) })
+	// resp 为 nil 即出站阶段已终结:handled=true(已写信封/断连静默)或 false(dial 失败/首 token
+	// 超时,候选循环换道),原样上抛,与旧内联早退逐点一致。
+	if iss.resp == nil {
+		return iss.handled, iss.class
 	}
-	resp, err := upstream.Do(upReq)
-	if err != nil {
-		return p.classifyTransportErr(w, r, err, &fired, m)
+	defer iss.cancel()
+	defer func() { _ = iss.resp.Body.Close() }()
+	if iss.resp.StatusCode < 200 || iss.resp.StatusCode >= 300 {
+		return p.imageNon2xx(r, ad, m, iss.resp)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return p.imageNon2xx(r, ad, m, resp)
-	}
-	return p.imageResponse(w, r, resp, &fired, m)
+	return p.imageResponse(w, r, iss.resp, iss.fired, m)
 }
 
 // imageResponse 读取、限长并回写图像响应；读失败区分客户端取消与截断。
 func (p *Proxy) imageResponse(w http.ResponseWriter, r *http.Request, resp *http.Response,
 	fired *atomic.Bool, m *meterState) (bool, failover.ErrorClass) {
-	// 多读一字节区别恰达上限和被截断的半包，完整读取前不提交任何客户端字节。
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxImageResponse+1))
-	if err != nil && (r.Context().Err() != nil || fired.Load()) {
-		return p.classifyTransportErr(w, r, err, fired, m)
+	// 完整读取前不提交任何客户端字节;恰达上限与截断的判别在 readBodyCapped 单点。
+	b, rerr, truncated := readBodyCapped(resp.Body, maxImageResponse)
+	if rerr != nil && (r.Context().Err() != nil || fired.Load()) {
+		return p.classifyTransportErr(w, r, rerr, fired, m)
 	}
-	if err != nil || len(b) > maxImageResponse {
+	if rerr != nil || truncated {
 		return imageFail(m, failover.ClassMidStreamFail)
 	}
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
@@ -174,7 +170,7 @@ func (p *Proxy) imageResponse(w http.ResponseWriter, r *http.Request, resp *http
 	w.WriteHeader(resp.StatusCode)
 	n, err := w.Write(b)
 	if err != nil || n != len(b) {
-		m.status = "client_cancel"
+		m.status = statusClientCancel
 		m.class = failover.ClassContextCanceled
 		return true, m.class
 	}
@@ -184,7 +180,7 @@ func (p *Proxy) imageResponse(w http.ResponseWriter, r *http.Request, resp *http
 // imageNon2xx 图像上游非 2xx：归类并记录可读 message，信封由候选循环统一输出。
 func (p *Proxy) imageNon2xx(r *http.Request, ad adapter.Adapter, m *meterState,
 	resp *http.Response) (bool, failover.ErrorClass) {
-	return true, p.absorbNon2xx(r, ad, m, resp, readNon2xxBody(resp), false, false)
+	return true, p.absorbNon2xx(r, ad, m, resp, readNon2xxBody(resp), stashNone)
 }
 
 func (p *Proxy) recordImages(r *http.Request, alias string, cand failover.Candidate,
@@ -197,9 +193,9 @@ func (p *Proxy) recordImages(r *http.Request, alias string, cand failover.Candid
 	row := metering.NewRow(metering.RowParams{
 		RequestID: loggingRequestID(r.Context()), TenantID: tenant, APIKeyID: key,
 		ModelAlias: alias, UpstreamModel: cand.Model, Provider: cand.Provider,
-		Status: m.status, ErrorClass: errorClassOf(m), TotalMs: total, Currency: currency,
+		Status: m.status.String(), ErrorClass: errorClassOf(m), TotalMs: total, Currency: currency,
 	})
-	if m.status == "ok" {
+	if m.status == statusOK {
 		row.CostCredits = cost
 	}
 	p.submitMeterRow(cand, alias, m, total, row)

@@ -3,13 +3,15 @@
 // Teams 任意成员键口径已文档化)。usage.{rolling,weekly,monthly} 各
 // {status,percent,resetsAt}:percent 为已用口径整数 0-100(换算 100−),resetsAt 为
 // ISO8601;rolling 即 5h 窗口(月额 20%,首用起算),weekly 周一 00:00 UTC 重置,
-// monthly 按计费周期。HTTP 401 无效键 / 403 EntitlementError 由 fetchJSON 凭证类归类。
+// monthly 按计费周期。HTTP 401 无效键 / 403 EntitlementError 由 obskit.FetchJSON 凭证类归类。
 package quota
 
 import (
 	"context"
 	"net/http"
 	"time"
+
+	"github.com/solvela/muniu/internal/obskit"
 )
 
 type openCodeQuerier struct {
@@ -53,7 +55,7 @@ func openCodeWindow(kind string, m *openCodeMeter) *Window {
 // Query 逐 key 查询 Go 三窗口。
 func (q *openCodeQuerier) Query(ctx context.Context, key string) ([]Window, error) {
 	var body openCodeResp
-	if err := fetchJSON(ctx, q.client, q.endpoint, key, "bearer", &body); err != nil {
+	if err := obskit.FetchJSON(ctx, q.client, q.endpoint, key, "bearer", "quota", &body); err != nil {
 		return nil, err
 	}
 	var out []Window
@@ -70,7 +72,7 @@ func (q *openCodeQuerier) Query(ctx context.Context, key string) ([]Window, erro
 		}
 	}
 	if len(out) == 0 {
-		return nil, qerr(ClassParse, "quota: opencode 无可解析窗口(待真机 fixture)")
+		return nil, obskit.NewError(obskit.ClassParse, "quota: opencode 无可解析窗口(待真机 fixture)")
 	}
 	return out, nil
 }

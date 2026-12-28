@@ -30,6 +30,28 @@ const (
 var cacheAffinityRequests = metrics.NewCounterVec("muniu_cache_affinity_total",
 	"会话缓存亲和判定计数", "result")
 
+// affinityResult 亲和查表三态。指标/日志串值经 String() 单点收敛,与历史字面量
+// "hit"/"stale"/"miss" 对拍钉死(枚举对拍测试);改串值即指标契约级。
+type affinityResult uint8
+
+const (
+	affinityMiss  affinityResult = iota // 无条目或归属不匹配(不可见,不泄露存在性)
+	affinityStale                       // 过期,查表即删条
+	affinityHit                         // 命中且归属匹配
+)
+
+// String 指标/日志串值;零值为 miss(查表失败的缺省形态)。
+func (r affinityResult) String() string {
+	switch r {
+	case affinityStale:
+		return "stale"
+	case affinityHit:
+		return "hit"
+	default:
+		return "miss"
+	}
+}
+
 type cacheAffinityEntry struct {
 	sessionID       string
 	provider, keyID string
@@ -76,29 +98,29 @@ func (t *cacheAffinityTable) note(sessionID, provider, keyID, apiKeyID string) {
 	}
 }
 
-// lookup 查亲和:命中返回 (provider, keyID, "hit");过期返回 ("","", "stale") 并删条;
-// 归属不匹配(apiKeyID 不同)按 miss 语义返回 "", "", "miss"(不可见,不泄露存在性)。
-func (t *cacheAffinityTable) lookup(sessionID, apiKeyID string, now time.Time) (string, string, string) {
+// lookup 查亲和:命中返回 (provider, keyID, affinityHit);过期返回 ("","", affinityStale) 并删条;
+// 归属不匹配(apiKeyID 不同)按 miss 语义返回 "", "", affinityMiss(不可见,不泄露存在性)。
+func (t *cacheAffinityTable) lookup(sessionID, apiKeyID string, now time.Time) (string, string, affinityResult) {
 	if sessionID == "" {
-		return "", "", "miss"
+		return "", "", affinityMiss
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e, ok := t.entries[sessionID]
 	if !ok {
-		return "", "", "miss"
+		return "", "", affinityMiss
 	}
 	en := e.Value.(*cacheAffinityEntry)
 	if now.Sub(en.at) > cacheAffinityTTL {
 		t.lru.Remove(e)
 		delete(t.entries, sessionID)
-		return "", "", "stale"
+		return "", "", affinityStale
 	}
 	if en.apiKeyID != apiKeyID {
-		return "", "", "miss"
+		return "", "", affinityMiss
 	}
 	t.lru.MoveToFront(e)
-	return en.provider, en.keyID, "hit"
+	return en.provider, en.keyID, affinityHit
 }
 
 // drop 清除粘性:本次尝试在 stick 键上失败或发生换道即调(缓存前提已破);换道清条,

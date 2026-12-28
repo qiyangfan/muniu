@@ -21,11 +21,22 @@ type AdminAudit struct {
 	CreatedAt string `json:"created_at"`
 }
 
-// AppendAdminAudit 不提供更新或删除接口。
-func AppendAdminAudit(ctx context.Context, db *sql.DB, a AdminAudit) error {
-	_, err := db.ExecContext(ctx, `INSERT INTO admin_audit_log VALUES(?,?,?,?,?,?,?,?,?)`,
+// auditExec 审计写入的最小执行面:*sql.DB 与 *sql.Tx 均满足,插列单源供两条写路径复用。
+type auditExec interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+// insertAuditStmt 审计行写入单源:INSERT 依赖 admin_audit_log 全列位置序,增列只改这一处
+// (AppendAdminAudit 直写与 ApplyControlState 事务内写共用,漂移即落库错位)。
+func insertAuditStmt(ctx context.Context, exec auditExec, a AdminAudit) error {
+	_, err := exec.ExecContext(ctx, `INSERT INTO admin_audit_log VALUES(?,?,?,?,?,?,?,?,?)`,
 		a.ID, a.RequestID, a.ActorKind, a.ActorName, a.Action, a.TargetID, a.Outcome, a.Detail, a.CreatedAt)
 	return err
+}
+
+// AppendAdminAudit 不提供更新或删除接口。
+func AppendAdminAudit(ctx context.Context, db *sql.DB, a AdminAudit) error {
+	return insertAuditStmt(ctx, db, a)
 }
 
 type auditCursor struct {

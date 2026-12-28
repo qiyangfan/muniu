@@ -136,6 +136,7 @@ func LoadCacheRows(ctx context.Context, db *sql.DB) ([]CacheRow, error) {
 }
 
 // scanCacheInto 扫描一行缓存条目，单行与多行共用；时间列为 RFC3339Nano。
+// 时刻列损坏按错误返回(宁拒不放行),与 GetAPIKeyByHash 同一纪律,语义不明的行不得进缓存索引。
 func scanCacheInto(scanner interface{ Scan(...any) error }) (*CacheRow, error) {
 	var r CacheRow
 	var created, expires string
@@ -144,8 +145,12 @@ func scanCacheInto(scanner interface{ Scan(...any) error }) (*CacheRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
-	r.ExpiresAt, _ = time.Parse(time.RFC3339Nano, expires)
+	if r.CreatedAt, err = time.Parse(time.RFC3339Nano, created); err != nil {
+		return nil, fmt.Errorf("store: 语义缓存 created_at 形态: %w", err)
+	}
+	if r.ExpiresAt, err = time.Parse(time.RFC3339Nano, expires); err != nil {
+		return nil, fmt.Errorf("store: 语义缓存 expires_at 形态: %w", err)
+	}
 	return &r, nil
 }
 

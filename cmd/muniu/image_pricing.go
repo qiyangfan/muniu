@@ -10,21 +10,6 @@ import (
 	"github.com/solvela/muniu/internal/store"
 )
 
-func imagePrices(
-	rows map[string]store.ImagePricingRecord, settlement string, fx int64,
-) (map[string]metering.ImagePrice, error) {
-	out := map[string]metering.ImagePrice{}
-	for alias, r := range rows {
-		price := metering.ImagePrice{Currency: r.Currency, DefaultCredits: r.DefaultCredits, Tiers: r.Tiers}
-		p, err := metering.SettleImagePrice(price, settlement, fx)
-		if err != nil {
-			return nil, err
-		}
-		out[alias] = p
-	}
-	return out, nil
-}
-
 func assembleImagePricing(ctx context.Context, db *sql.DB, cfg *config.Config, settlement string, fx int64) (
 	*metering.ImagePriceDirectory, map[string]metering.ImagePrice,
 	func(context.Context, string, *store.ImagePricingRecord) error, error,
@@ -37,7 +22,7 @@ func assembleImagePricing(ctx context.Context, db *sql.DB, cfg *config.Config, s
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	prices, err := imagePrices(all, settlement, fx)
+	prices, err := metering.ImagePrices(all, settlement, fx)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -106,7 +91,7 @@ func updateImagePricing(ctx context.Context, db *sql.DB, dir *metering.ImagePric
 	if err != nil {
 		return err
 	}
-	prices, err := imagePrices(all, settlement, fx)
+	prices, err := metering.ImagePrices(all, settlement, fx)
 	if err != nil {
 		return store.MarkBusiness(err)
 	}

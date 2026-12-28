@@ -38,6 +38,23 @@ type RegistrationStatus struct {
 	LastError   string    `json:"last_error,omitempty"`
 }
 
+// 注册状态词表(RegistrationStatus.State 单源,控制台诊断消费):starting 未完成首次注册;
+// ok 注册/心跳正常;degraded 注册或心跳失败退避中;disabled 未装配(standalone)。
+// 与 X-01 wire 健康值域(WireHealth*)刻意不同构,翻译见 reportHealth。
+const (
+	RegStateStarting = "starting"
+	RegStateOK       = "ok"
+	RegStateDegraded = "degraded"
+	RegStateDisabled = "disabled"
+)
+
+// X-01 wire 契约字面量(已冻结,见 contracts/control-plane-wire.v1.yaml 的 HealthEvent
+// status enum 与 HANDOFF 开放项/X-01 冻结决议):健康事件上报值域,改动即跨服务失配。
+const (
+	WireHealthUp       = "UP"
+	WireHealthDegraded = "DEGRADED"
+)
+
 // Registrar 注册/心跳循环。
 type Registrar struct {
 	Client   *Client
@@ -66,7 +83,7 @@ func NewRegistrar(client *Client, id Identity, interval time.Duration, health fu
 		backoff = time.Second
 	}
 	return &Registrar{Client: client, Identity: id, Interval: interval, Backoff: backoff,
-		Health: health, Logger: logger, status: RegistrationStatus{State: "starting"}}
+		Health: health, Logger: logger, status: RegistrationStatus{State: RegStateStarting}}
 }
 
 // Run 启动即注册，成功后周期心跳；任何失败指数退避并重新注册（幂等）。
@@ -124,8 +141,8 @@ func (r *Registrar) register(ctx context.Context) error {
 		return err
 	}
 	r.mu.Lock()
-	wasOK := r.status.State == "ok"
-	r.status.State = "ok"
+	wasOK := r.status.State == RegStateOK
+	r.status.State = RegStateOK
 	r.status.LastSuccess = time.Now().UTC()
 	r.status.LastError = ""
 	r.status.Attempts = 0
@@ -149,8 +166,8 @@ func (r *Registrar) heartbeat(ctx context.Context) error {
 	}
 	r.reportHealth(ctx, r.health(ctx))
 	r.mu.Lock()
-	recovered := r.status.State != "ok"
-	r.status.State = "ok"
+	recovered := r.status.State != RegStateOK
+	r.status.State = RegStateOK
 	r.status.LastSuccess = time.Now().UTC()
 	r.status.LastError = ""
 	r.mu.Unlock()
@@ -163,9 +180,9 @@ func (r *Registrar) heartbeat(ctx context.Context) error {
 // reportHealth 上报真实健康事件；未知状态按 DEGRADED 上报，不伪造 UP。
 // 健康上报失败不改变注册状态，避免把控制面局部故障误判为数据面故障。
 func (r *Registrar) reportHealth(ctx context.Context, h Health) {
-	status := "DEGRADED"
+	status := WireHealthDegraded
 	if h.Status == "ok" {
-		status = "UP"
+		status = WireHealthUp
 	}
 	payload := map[string]any{
 		"serviceId":  r.Identity.ServiceID,
@@ -197,8 +214,8 @@ func (r *Registrar) health(ctx context.Context) Health {
 // setFailure 记录失败：attempts 累计，下一次循环先重新注册；状态迁移时审计一次。
 func (r *Registrar) setFailure(ctx context.Context, err error) {
 	r.mu.Lock()
-	transition := r.status.State != "degraded"
-	r.status.State = "degraded"
+	transition := r.status.State != RegStateDegraded
+	r.status.State = RegStateDegraded
 	r.status.LastAttempt = time.Now().UTC()
 	r.status.Attempts++
 	r.status.LastError = err.Error()

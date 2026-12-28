@@ -1,25 +1,24 @@
 // 快照验签公钥来源：锦官 JWKS 按 kid 缓存，静态 PEM 仅作显式 pin。
+// 拉取与 RSA 解析走 internal/jwks 公共层(PolicyRSAMin2048);本文件只保留缓存壳
+// (TTL + 未知 kid 限速强制刷新 + 拉取失败回退陈旧键集)。
 package control
 
 import (
 	"context"
 	"crypto/rsa"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"math/big"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/solvela/muniu/internal/jwks"
 )
 
 const (
 	jwksTTL          = 5 * time.Minute
 	jwksForceRefresh = 30 * time.Second
-	jwksMaxBytes     = 1 << 20
 )
 
 // KeySource 按快照签名 kid 解析 RSA 公钥；kid 为空时返回全部已发布公钥。
@@ -52,9 +51,8 @@ func (s StaticKeySource) Keys(ctx context.Context) ([]*rsa.PublicKey, error) {
 
 // JWKSKeySource 拉取并缓存锦官 JWKS；未知 kid 触发限速强制刷新。
 type JWKSKeySource struct {
-	URL     string
-	Client  *http.Client
-	Timeout time.Duration
+	URL    string
+	Client *http.Client // nil = jwks.Fetch 缺省 client(10s 超时,不跟随重定向)
 
 	mu       sync.Mutex
 	keys     map[string]*rsa.PublicKey
@@ -62,9 +60,9 @@ type JWKSKeySource struct {
 	forcedAt time.Time
 }
 
-// NewJWKSKeySource 构造 JWKS 公钥源；缺省 10 秒超时。
+// NewJWKSKeySource 构造 JWKS 公钥源；传输策略由 jwks.Fetch 缺省承担。
 func NewJWKSKeySource(url string) *JWKSKeySource {
-	return &JWKSKeySource{URL: url, Timeout: 10 * time.Second}
+	return &JWKSKeySource{URL: url}
 }
 
 // Key 按 kid 选公钥；缓存未命中时强制刷新一次。
@@ -129,59 +127,28 @@ func (s *JWKSKeySource) load(ctx context.Context, force bool) (map[string]*rsa.P
 }
 
 func (s *JWKSKeySource) fetch(ctx context.Context) (map[string]*rsa.PublicKey, error) {
-	client := s.Client
-	if client == nil {
-		client = &http.Client{
-			Timeout: s.Timeout,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("control: 构造 JWKS 请求: %w", err)
-	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := client.Do(req)
+	raw, err := jwks.Fetch(ctx, s.Client, s.URL)
 	if err != nil {
 		return nil, fmt.Errorf("control: 拉取 JWKS: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("control: JWKS 返回 %d", resp.StatusCode)
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, jwksMaxBytes))
-	if err != nil {
-		return nil, fmt.Errorf("control: 读取 JWKS: %w", err)
 	}
 	return parseJWKS(raw)
 }
 
-type jwksDocument struct {
-	Keys []jwksEntry `json:"keys"`
-}
-
-type jwksEntry struct {
-	Kty string `json:"kty"`
-	Kid string `json:"kid"`
-	N   string `json:"n"`
-	E   string `json:"e"`
-}
-
+// parseJWKS 解析为 kid → RSA 公钥表:仅接受 RSA 键且模长 ≥2048(PolicyRSAMin2048),
+// 任一条目构造失败整包拒绝(签名权威单侧可控,坏键不得静默降级),空键集显式报错。
 func parseJWKS(raw []byte) (map[string]*rsa.PublicKey, error) {
-	var doc jwksDocument
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, fmt.Errorf("control: JWKS JSON 非法: %w", err)
+	doc, err := jwks.ParseDocument(raw)
+	if err != nil {
+		return nil, err
 	}
 	keys := make(map[string]*rsa.PublicKey, len(doc.Keys))
 	for _, entry := range doc.Keys {
 		if entry.Kty != "RSA" || strings.TrimSpace(entry.Kid) == "" {
 			continue
 		}
-		key, err := entry.publicKey()
-		if err != nil {
-			return nil, err
+		key, kerr := jwks.RSAPublicKey(entry.Kid, entry.N, entry.E, jwks.PolicyRSAMin2048())
+		if kerr != nil {
+			return nil, kerr
 		}
 		keys[entry.Kid] = key
 	}
@@ -189,21 +156,4 @@ func parseJWKS(raw []byte) (map[string]*rsa.PublicKey, error) {
 		return nil, errors.New("control: JWKS 没有可用的 RSA 公钥")
 	}
 	return keys, nil
-}
-
-func (e jwksEntry) publicKey() (*rsa.PublicKey, error) {
-	nBytes, err := base64.RawURLEncoding.DecodeString(e.N)
-	if err != nil || len(nBytes) == 0 {
-		return nil, fmt.Errorf("control: JWKS kid=%s 的 n 非法", e.Kid)
-	}
-	eBytes, err := base64.RawURLEncoding.DecodeString(e.E)
-	if err != nil || len(eBytes) == 0 {
-		return nil, fmt.Errorf("control: JWKS kid=%s 的 e 非法", e.Kid)
-	}
-	modulus := new(big.Int).SetBytes(nBytes)
-	exponent := new(big.Int).SetBytes(eBytes)
-	if modulus.BitLen() < 2048 || !exponent.IsInt64() {
-		return nil, fmt.Errorf("control: JWKS kid=%s 的 RSA 公钥强度非法", e.Kid)
-	}
-	return &rsa.PublicKey{N: modulus, E: int(exponent.Int64())}, nil
 }

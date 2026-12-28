@@ -7,8 +7,38 @@
 package ratelimit
 
 import (
+	"errors"
+	"fmt"
+	"log/slog"
 	"time"
 )
+
+// For 按配置选择限流计数后端：inmem 缺省（实例自治，零变更）；redis 为集群共享视图。
+// 返回值依次为进程内 TPM（RPM 闸恒用）、记账回填器（redis 时走共享后端）、共享后端
+// （inmem 时为 nil）与装配错误；后端选择错误文案是启动配置契约，不得改写。
+func For(backend, redisAddr string, logger *slog.Logger) (*TPM, TPMRecorder, SharedBackend, error) {
+	tpm := NewTPM()
+	var sharedBackend SharedBackend
+	var recorder TPMRecorder = tpm
+	var tenantRecorder TenantTPMRecorder = tpm
+	switch backend {
+	case "", "inmem":
+	case "redis":
+		if redisAddr == "" {
+			return nil, nil, nil, errors.New("ratelimit.backend=redis 需要配置 ratelimit.redis_addr")
+		}
+		shared := NewRedisBackend(redisAddr, logger)
+		sharedBackend = shared
+		recorder = shared
+		tenantRecorder = shared
+		if logger != nil {
+			logger.Info("限流共享视图启用(redis)", "addr", redisAddr)
+		}
+	default:
+		return nil, nil, nil, fmt.Errorf("ratelimit.backend 须为 inmem|redis,got %s", backend)
+	}
+	return tpm, CompositeRecorder{Key: recorder, Tenant: tenantRecorder}, sharedBackend, nil
+}
 
 // SharedBackend 共享计数后端（redis 形态）；inmem 现状即 Gate 直引的 Limiter/TPM，无需适配。
 type SharedBackend interface {

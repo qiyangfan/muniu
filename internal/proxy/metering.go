@@ -25,6 +25,28 @@ import (
 // 不新增错误类型；预检拒绝与流中断言共用。
 const costBudgetExceededCode = "cost_budget_exceeded"
 
+// meterStatus 请求计量三态。对外记录面(落账行 status 列与指标 status 标签)的串值
+// 经 String() 单点收敛,与历史字面量逐字节对齐;改串值即契约级。
+type meterStatus uint8
+
+const (
+	statusOK           meterStatus = iota // 正常完成(零值为 ok,meterState 构造点显式置位)
+	statusError                           // 上游/管道失败,error_class 列随之记录
+	statusClientCancel                    // 客户端断连,静默退出不计失败
+)
+
+// String 记录面串值;三态与历史字面量 "ok"/"error"/"client_cancel" 对拍钉死(见枚举对拍测试)。
+func (s meterStatus) String() string {
+	switch s {
+	case statusError:
+		return "error"
+	case statusClientCancel:
+		return "client_cancel"
+	default:
+		return "ok"
+	}
+}
+
 // meterState 单请求计量状态，随 attempt 生命周期演进，退出时统一落账。
 type meterState struct {
 	start    time.Time
@@ -35,7 +57,7 @@ type meterState struct {
 	contentOut   strings.Builder                               // 仅 content 增量，语义缓存拼包用，不含 reasoning
 	finishReason string                                        // 流式终态，判定表口径，供缓存准入 finish=stop 判定
 	est          bool                                          // 估算路径置位
-	status       string                                        // ok | error | client_cancel
+	status       meterStatus                                   // ok | error | client_cancel
 	class        failover.ErrorClass
 	firstMs      *int64 // 首 token 延迟，开闸时刻
 	firstSet     bool
@@ -71,6 +93,23 @@ type meterState struct {
 	budgetOutEst        int64             // 输出逐帧估算累计，含 delta 文本与工具参数
 	upstreamKeyID       string            // 本次 attempt 使用的上游池成员 ID(ADR-0029 归因落账)
 	quotaCapture        func(http.Header) // claude-oauth 2xx 响应头捕获(装配观察者;nil=零开销)
+}
+
+// validUsageRaw 上游 JSON 原始值有效性:非空且非字面 null(编码侧缺字段两态归一)。
+// usage 帧判空的单源;tools/响应体等「原始 JSON 值在场」判定同语义复用,勿另写比较。
+func validUsageRaw(raw json.RawMessage) bool {
+	return len(raw) > 0 && string(raw) != "null"
+}
+
+// absorbUsage 上游 usage 原始帧入库单点:帧有效即入 usageFrames,缺失即置估算位。
+// 非流式整包(chat/embeddings)与直通整包/多模态四个吸收点共用;流式 absorbStreamUsage
+// 不置估算位(终帧缺失的估算出口在 noteUsageMissing),故不经此函数,仅共享 validUsageRaw。
+func (m *meterState) absorbUsage(raw json.RawMessage) {
+	if validUsageRaw(raw) {
+		m.usageFrames = append(m.usageFrames, raw)
+	} else {
+		m.est = true
+	}
 }
 
 // markFirstToken 记录首 token 延迟，仅首个内容帧时生效。
@@ -155,7 +194,7 @@ func (p *Proxy) record(r *http.Request, modelAlias, upstream string, cand failov
 		UpstreamModel: upstream,
 		UpstreamKeyID: m.upstreamKeyID,
 		Stream:        m.stream,
-		Status:        m.status,
+		Status:        m.status.String(),
 		ErrorClass:    errorClassOf(m),
 		Usage:         usage,
 		Estimated:     estimated,
@@ -181,7 +220,7 @@ func (p *Proxy) record(r *http.Request, modelAlias, upstream string, cand failov
 func (p *Proxy) submitMeterRow(cand failover.Candidate, alias string, m *meterState,
 	total int64, row metering.UsageRow) {
 	UpstreamTotal.Inc(cand.Provider, errorClassOf(m))
-	RequestsTotal.Inc(alias, m.status)
+	RequestsTotal.Inc(alias, m.status.String())
 	RequestDuration.Observe(float64(total))
 	p.pipeline.Submit(row)
 }
@@ -278,7 +317,7 @@ func (p *Proxy) reportKeyOutcome(pool *keypool.Pool, key *keypool.Key,
 	class failover.ErrorClass, handled bool, m *meterState) {
 	now := time.Now()
 	// 成功：状态 ok 且无错误类
-	if handled && class == "" && m.status == "ok" {
+	if handled && class == "" && m.status == statusOK {
 		pool.Report(key, keypool.OutcomeSuccess, now, 0)
 		return
 	}
@@ -356,7 +395,7 @@ func mergeUsage(base, next protocol.Usage) protocol.Usage {
 
 // errorClassOf 错误类列：仅失败请求记录，成功与断连不记。
 func errorClassOf(m *meterState) string {
-	if m.status == "error" && m.class != "" {
+	if m.status == statusError && m.class != "" {
 		return string(m.class)
 	}
 	return ""
@@ -457,7 +496,7 @@ func (m *meterState) absorbStreamUsage(src []byte, meta adapter.EventMeta) {
 	var frame struct {
 		Usage json.RawMessage `json:"usage"`
 	}
-	if err := json.Unmarshal(src, &frame); err != nil || len(frame.Usage) == 0 || string(frame.Usage) == "null" {
+	if err := json.Unmarshal(src, &frame); err != nil || !validUsageRaw(frame.Usage) {
 		return
 	}
 	m.usageFrames = append(m.usageFrames, frame.Usage)

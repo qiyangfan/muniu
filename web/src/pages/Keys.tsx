@@ -1,5 +1,5 @@
 // 密钥管理:列表/签发(明文仅此一次)/吊销。
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { KeyRound } from "lucide-react";
 import { api, type KeyRecord, type Tenant } from "../lib/api";
 import { Button } from "../components/ui/button";
@@ -30,7 +30,7 @@ import { DataList, type DataCol } from "../components/data-list";
 import { FormRow } from "../components/form-row";
 import { StatusBadge, type StatusMeta } from "../components/status-badge";
 import { formatDateTime, formatNumber } from "../lib/datetime";
-import { fmtCredits, rfc3339ToLocal, errorMessage } from "../lib/utils";
+import { dateToLocalInput, fmtCredits, rfc3339ToLocal, errorMessage } from "../lib/utils";
 
 // 状态优先级：已吊销、已停用、启用。
 const KEY_STATUS_META: StatusMeta = {
@@ -49,7 +49,7 @@ const textToAllowlist = (text: string) =>
     .map((s) => s.trim())
     .filter(Boolean);
 
-// 填入 N 天后的本地时刻；签发和编辑表单共用。
+// 填入 N 天后的本地时刻;签发和编辑表单共用。
 function QuickExpires({ onPick }: { onPick: (v: string) => void }) {
   return (
     <div className="flex flex-wrap gap-2">
@@ -60,11 +60,7 @@ function QuickExpires({ onPick }: { onPick: (v: string) => void }) {
           variant="outline"
           size="sm"
           onClick={() => {
-            const d = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
-            const pad = (n: number) => String(n).padStart(2, "0");
-            onPick(
-              `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`,
-            );
+            onPick(dateToLocalInput(new Date(Date.now() + days * 24 * 60 * 60 * 1000)));
           }}
         >
           {days} 天后
@@ -78,7 +74,10 @@ export default function Keys() {
   const [keys, setKeys] = useState<KeyRecord[]>([]);
   // 明文 key 用于请求鉴权，ID 用于平台绑定，二者不可互换。
   const [issued, setIssued] = useState<{ key: string; id: string } | null>(null);
+  // 错误双车道(对齐 Balances 页):err 只承载列表/租户加载失败,actionErr 承载
+  // 签发/吊销/启停/编辑保存等操作失败;弹窗内只渲染 actionErr,避免页面级加载错误串进编辑弹窗。
   const [err, setErr] = useState("");
+  const [actionErr, setActionErr] = useState("");
   const [name, setName] = useState("");
   // 租户选择来自 GET /tenants:后端已按管理范围收敛,TENANT 主体天然只能选绑定租户。
   const [tenants, setTenants] = useState<Tenant[]>([]);
@@ -102,38 +101,50 @@ export default function Keys() {
     allowed: "",
   });
 
+  // 请求序号守卫:启停/吊销后的重取与加载连发时,慢的旧响应不得覆盖新列表。
+  const seq = useRef(0);
   const refresh = useCallback(() => {
+    const current = ++seq.current;
     api
       .listKeys()
       .then((r) => {
+        if (current !== seq.current) return;
         setKeys(r.keys);
         setErr("");
         setLoaded(true);
       })
       .catch((e) => {
+        if (current !== seq.current) return;
         setErr(errorMessage(e));
         setLoaded(true);
       });
   }, []);
   useEffect(refresh, [refresh]);
   useEffect(() => {
+    let cancelled = false;
     api
       .listTenants()
       .then((r) => {
+        if (cancelled) return;
         setTenants(r.tenants);
         // 默认选中首个可管理租户,消除手输不存在的租户名。
         setTenant((cur) => cur || (r.tenants[0]?.name ?? ""));
       })
-      .catch((e) => setErr(errorMessage(e)));
+      .catch((e) => {
+        if (!cancelled) setErr(errorMessage(e));
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const revoke = async (prefix: string) => {
     try {
       await api.revokeKey(prefix);
-      setErr("");
+      setActionErr("");
       refresh();
     } catch (e2) {
-      setErr((e2 as Error).message);
+      setActionErr(errorMessage(e2));
     }
   };
 
@@ -142,15 +153,16 @@ export default function Keys() {
     if (!k.id || k.status === "revoked") return;
     try {
       await api.patchKey(k.id, { disabled: !k.disabled });
-      setErr("");
+      setActionErr("");
       refresh();
     } catch (e2) {
-      setErr((e2 as Error).message);
+      setActionErr(errorMessage(e2));
     }
   };
 
   const openEdit = (k: KeyRecord) => {
-    setErr("");
+    // 只清操作车道:页面级加载错误与本弹窗无关,不得由打开编辑动作清除。
+    setActionErr("");
     setEditTarget(k);
     setEditForm({
       rpm: k.rpm_limit ?? 0,
@@ -177,11 +189,11 @@ export default function Keys() {
         allowed_models:
           textToAllowlist(editForm.allowed).length === 0 ? null : textToAllowlist(editForm.allowed),
       });
-      setErr("");
+      setActionErr("");
       setEditTarget(null);
       refresh();
     } catch (e2) {
-      setErr((e2 as Error).message);
+      setActionErr(errorMessage(e2));
     } finally {
       setBusy(false);
     }
@@ -331,7 +343,7 @@ export default function Keys() {
 
   const submitKey = async () => {
     if (!tenant) {
-      setErr("请选择租户");
+      setActionErr("请选择租户");
       return;
     }
     setBusy(true);
@@ -347,7 +359,7 @@ export default function Keys() {
         ...(expires ? { expires_at: new Date(expires).toISOString() } : {}),
       });
       setIssued({ key: r.key, id: r.id });
-      setErr("");
+      setActionErr("");
       setName("");
       // 重置表单，避免沿用上一把 key 的过期时间。
       setExpires("");
@@ -357,7 +369,7 @@ export default function Keys() {
       setAllowed("");
       refresh();
     } catch (e2) {
-      setErr(errorMessage(e2));
+      setActionErr(errorMessage(e2));
     } finally {
       setBusy(false);
     }
@@ -467,8 +479,9 @@ export default function Keys() {
         过期时刻留空表示永不过期;模型白名单留空表示不限,白名单外的别名请求将被拒绝(403);1 credit =
         十亿分之一本币。
       </p>
-      {/* 错误与明文 key 分开显示，避免误复制。 */}
-      {err && <ErrorAlert text={`错误:${err}`} />}
+      {/* 错误与明文 key 分开显示，避免误复制。加载错误与操作错误双车道分列。 */}
+      {err && <ErrorAlert text={`加载失败:${err}`} />}
+      {actionErr && <ErrorAlert text={`操作失败:${actionErr}`} />}
       {issued && (
         <NoticeBanner>
           <div className="space-y-1.5">
@@ -509,7 +522,8 @@ export default function Keys() {
               局部生效:保存后下一请求即用新限额;过期时刻清空 = 永不过期。
             </AlertDialogDescription>
           </AlertDialogHeader>
-          {err && <ErrorAlert text={`错误:${err}`} />}
+          {/* 弹窗只渲染操作车道:页面级加载错误不该在编辑弹窗里出现。 */}
+          {actionErr && <ErrorAlert text={`操作失败:${actionErr}`} />}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <FormRow label="RPM(每分钟请求数)" htmlFor="edit-rpm">
               <Input

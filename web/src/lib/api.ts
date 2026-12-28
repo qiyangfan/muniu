@@ -86,11 +86,9 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
-  } catch (err) {
-    // 使用统一中文提示，并将原始错误保留在 raw 字段。
-    const e = new Error("网络连接失败,请检查网络后重试") as Error & { raw?: string };
-    e.raw = err instanceof Error ? err.message : String(err);
-    throw e;
+  } catch {
+    // fetch 拒绝(断网/超时)无可用端点信息,统一中文提示,原始异常不外泄到界面。
+    throw new Error("网络连接失败,请检查网络后重试");
   }
   const text = await resp.text();
   // 登录入口只剩整页跳转与 whoami 探测,401 一律视为会话过期

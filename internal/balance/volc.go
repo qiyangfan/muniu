@@ -27,7 +27,7 @@ type volcBSSQuerier struct {
 	accessKey string
 	secretKey string
 	endpoint  string       // 空 = 官方端点;测试注入 stub
-	client    *http.Client // 渠道出站代理 client;nil = 共享 balanceHTTP
+	client    *http.Client // 渠道出站代理 client;nil = 共享 obskit.DefaultHTTP
 }
 
 func (q *volcBSSQuerier) addr() string {
@@ -74,7 +74,7 @@ func (q *volcBSSQuerier) signedRequest(ctx context.Context) (*http.Request, erro
 	endpoint := q.addr() + "?" + signed.CanonicalQuery
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, qerr(ClassParse, "balance: volc 构造请求失败: %v", err)
+		return nil, obskit.NewError(obskit.ClassParse, "balance: volc 构造请求失败: %v", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Date", signed.XDate)
@@ -86,31 +86,31 @@ func (q *volcBSSQuerier) signedRequest(ctx context.Context) (*http.Request, erro
 // volcExecute 发请求并解析响应。
 func volcExecute(req *http.Request, cl *http.Client) (Balance, error) {
 	if cl == nil {
-		cl = balanceHTTP
+		cl = obskit.DefaultHTTP
 	}
 	resp, err := cl.Do(req)
 	if err != nil {
-		return Balance{}, qerrWrap(ClassNetwork, err, "balance: volc 请求失败")
+		return Balance{}, obskit.NewRequestError("balance", "volc 请求失败", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if err := volcStatusError(resp.StatusCode); err != nil {
 		return Balance{}, err
 	}
 	var body volcBSSResp
-	dec := json.NewDecoder(io.LimitReader(resp.Body, respLimit))
+	dec := json.NewDecoder(io.LimitReader(resp.Body, obskit.RespLimit))
 	dec.UseNumber()
 	if err := dec.Decode(&body); err != nil {
-		return Balance{}, qerr(ClassParse, "balance: volc 响应解析失败: %v", err)
+		return Balance{}, obskit.NewError(obskit.ClassParse, "balance: volc 响应解析失败: %v", err)
 	}
 	if md := body.ResponseMetadata; md != nil && md.Error != nil && md.Error.Code != "" {
-		return Balance{}, qerr(volcClassOf(md.Error.Code), "balance: volc 错误 %s", md.Error.Code)
+		return Balance{}, obskit.NewError(volcClassOf(md.Error.Code), "balance: volc 错误 %s", md.Error.Code)
 	}
 	credits, currency, ok := volcBalanceOf(body.Result)
 	if !ok {
-		return Balance{}, qerr(ClassParse, "balance: volc 响应未找到余额字段(待真机实证响应形态)")
+		return Balance{}, obskit.NewError(obskit.ClassParse, "balance: volc 响应未找到余额字段(待真机实证响应形态)")
 	}
 	if currency == "" {
-		return Balance{}, qerr(ClassParse, "balance: volc 响应缺币种字段")
+		return Balance{}, obskit.NewError(obskit.ClassParse, "balance: volc 响应缺币种字段")
 	}
 	return Balance{Credits: credits, Currency: currency}, nil
 }
@@ -118,10 +118,10 @@ func volcExecute(req *http.Request, cl *http.Client) (Balance, error) {
 // volcStatusError 非 2xx 归类:401/403 归凭证类(便于与网络故障区分处置)。
 func volcStatusError(status int) error {
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
-		return qerr(ClassCredential, "balance: volc 拒绝凭证 HTTP %d", status)
+		return obskit.NewError(obskit.ClassCredential, "balance: volc 拒绝凭证 HTTP %d", status)
 	}
 	if status < 200 || status >= 300 {
-		return qerr(ClassHTTP, "balance: volc HTTP %d", status)
+		return obskit.NewError(obskit.ClassHTTP, "balance: volc HTTP %d", status)
 	}
 	return nil
 }
@@ -201,11 +201,11 @@ func volcCurrencyOf(source map[string]json.RawMessage) string {
 }
 
 // volcClassOf 错误码归类:凭证/权限类单独成类。
-func volcClassOf(code string) Class {
+func volcClassOf(code string) string {
 	for _, marker := range []string{"Signature", "AccessKey", "Auth", "Permission", "Credential", "Forbidden"} {
 		if strings.Contains(code, marker) {
-			return ClassCredential
+			return obskit.ClassCredential
 		}
 	}
-	return ClassUpstream
+	return obskit.ClassUpstream
 }

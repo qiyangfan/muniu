@@ -30,7 +30,7 @@ func chatToolLoopInflight(req *protocol.ChatRequest) bool {
 		if m.Role == "tool" {
 			return true
 		}
-		if len(m.ToolCalls) > 0 && string(m.ToolCalls) != "null" && string(m.ToolCalls) != "[]" {
+		if validUsageRaw(m.ToolCalls) && string(m.ToolCalls) != "[]" {
 			return true
 		}
 	}

@@ -151,7 +151,7 @@ func (r *Runtime) SnapshotStatus() SnapshotStatus {
 // RegistrationStatus 注册状态；standalone 返回 disabled。
 func (r *Runtime) RegistrationStatus() RegistrationStatus {
 	if r.registrar == nil {
-		return RegistrationStatus{State: "disabled"}
+		return RegistrationStatus{State: RegStateDisabled}
 	}
 	return r.registrar.Status()
 }
@@ -175,7 +175,7 @@ func (r *Runtime) Commands(ctx context.Context, limit int) ([]CommandView, error
 // CommandStats 台账状态计数。
 func (r *Runtime) CommandStats(ctx context.Context) (map[string]int64, error) {
 	if r.opts.DB == nil {
-		return map[string]int64{CommandStatusPending: 0, CommandStatusAcked: 0, CommandStatusFailed: 0}, nil
+		return store.ZeroCommandStats(), nil
 	}
 	return store.CountControlCommandsByStatus(ctx, r.opts.DB)
 }

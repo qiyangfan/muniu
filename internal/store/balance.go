@@ -279,8 +279,9 @@ func deleteStaleCliffStates(ctx context.Context, db *sql.DB, provider string, ke
 	if err != nil {
 		return fmt.Errorf("store: 序列化保留规则: %w", err)
 	}
+	// LIKE 前缀与 ruleKeyCliffPrefix 同源拼接(常量无外部输入,无注入面)
 	if _, err := db.ExecContext(ctx, `DELETE FROM balance_alert_states
-		WHERE provider = ? AND rule_key LIKE 'cliff:%'
+		WHERE provider = ? AND rule_key LIKE '`+ruleKeyCliffPrefix+`%'
 		AND rule_key NOT IN (SELECT value FROM json_each(?))`,
 		provider, string(arr)); err != nil {
 		return fmt.Errorf("store: 清理骤降规则残留状态: %w", err)

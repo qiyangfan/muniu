@@ -61,21 +61,21 @@ func TestCacheAffinityTable_TTL归属与清除(t *testing.T) {
 	tbl := newCacheAffinityTable()
 	now := time.Now()
 	tbl.note("s1", "pa", "k1", "ak-1")
-	if prov, key, st := tbl.lookup("s1", "ak-1", now.Add(time.Second)); st != "hit" || prov != "pa" || key != "k1" {
+	if prov, key, st := tbl.lookup("s1", "ak-1", now.Add(time.Second)); st != affinityHit || prov != "pa" || key != "k1" {
 		t.Fatalf("命中失真: %s %s %s", prov, key, st)
 	}
-	if _, _, st := tbl.lookup("s1", "ak-2", now.Add(time.Second)); st != "miss" {
+	if _, _, st := tbl.lookup("s1", "ak-2", now.Add(time.Second)); st != affinityMiss {
 		t.Fatalf("跨 key 应不可见(miss 不泄露存在性): %s", st)
 	}
-	if _, _, st := tbl.lookup("s1", "ak-1", now.Add(cacheAffinityTTL+time.Second)); st != "stale" {
+	if _, _, st := tbl.lookup("s1", "ak-1", now.Add(cacheAffinityTTL+time.Second)); st != affinityStale {
 		t.Fatalf("过期应 stale: %s", st)
 	}
-	if _, _, st := tbl.lookup("s1", "ak-1", now); st != "miss" {
+	if _, _, st := tbl.lookup("s1", "ak-1", now); st != affinityMiss {
 		t.Fatal("过期条目应被清除")
 	}
 	tbl.note("s2", "pa", "k2", "ak-1")
 	tbl.drop("s2")
-	if _, _, st := tbl.lookup("s2", "ak-1", now); st != "miss" {
+	if _, _, st := tbl.lookup("s2", "ak-1", now); st != affinityMiss {
 		t.Fatal("drop 后应 miss")
 	}
 }

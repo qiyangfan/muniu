@@ -34,33 +34,24 @@ type eventResult struct {
 func (p *Proxy) attemptStream(w http.ResponseWriter, r *http.Request, upstream *http.Client,
 	ad adapter.Adapter, out *adapter.Outbound, m *meterState) (bool, failover.ErrorClass) {
 	m.stream, m.normalize = true, ad.NormalizeUsage
-	opCtx, opCancel := context.WithCancel(r.Context())
-	defer opCancel()
-	// 触发标志用原子位：Timer.Stop 不幂等，二次调用恒 false，不能作为是否超时的判据
-	var firstTokFired atomic.Bool
-	firstTok := time.AfterFunc(p.firstTokenTimeout(m), func() {
-		firstTokFired.Store(true)
-		opCancel()
-	})
-	defer firstTok.Stop()
-
-	upReq, err := p.outboundRequest(r, opCtx, out)
-	if err != nil {
+	iss := p.issueUpstream(w, r, upstream, out, m, nil, func() (bool, failover.ErrorClass) {
 		p.writeError(w, r, protocol.TypeInternal, "internal", "出站请求构造失败")
 		return true, failover.ClassUnknown
+	})
+	// resp 为 nil 即出站阶段已终结:handled=true(已写信封/断连静默)或 false(dial 失败/首 token
+	// 超时,候选循环换道),原样上抛,与旧内联早退逐点一致。
+	if iss.resp == nil {
+		return iss.handled, iss.class
 	}
-	resp, err := upstream.Do(upReq)
-	if err != nil {
-		return p.classifyTransportErr(w, r, err, &firstTokFired, m)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	p.captureQuotaHeaders(m, resp)
+	defer iss.cancel()
+	defer func() { _ = iss.resp.Body.Close() }()
+	p.captureQuotaHeaders(m, iss.resp)
 
-	if resp.StatusCode != http.StatusOK {
-		return p.streamRejected(w, r, ad, m, resp)
+	if iss.resp.StatusCode != http.StatusOK {
+		return p.streamRejected(w, r, ad, m, iss.resp)
 	}
 
-	evCh := startEventReader(resp.Body, opCtx)
+	evCh := startEventReader(iss.resp.Body, iss.opCtx)
 
 	// 每流测序优先，实现 adapter.StreamSequencer 者启用；gemini 等无序号 wire 需要跨帧工具调用计数，
 	// 未实现者维持无状态 StreamEvent 既有行为。
@@ -69,29 +60,20 @@ func (p *Proxy) attemptStream(w http.ResponseWriter, r *http.Request, upstream *
 		streamEvent = sq.NewStreamSequencer()
 	}
 
-	frame := &streamFrame{tok: &firstTokGate{gateOpen: false, firstTokFired: &firstTokFired, firstTok: firstTok,
+	frame := &streamFrame{tok: &firstTokGate{firstTokFired: iss.fired, firstTok: iss.firstTok,
 		chunkIdle: p.timeouts.ChunkIdle}}
-	defer frame.tok.stopIdle() // 流提前结束时不留计时到 ChunkIdle 的残余定时器。
-	for {
-		select {
-		case <-r.Context().Done():
-			return p.streamClientGone(opCancel, m, frame.tok)
-		case <-frame.tok.idleC:
-			return p.streamIdleAbort(opCancel, w, r, m)
-		case res, ok := <-evCh:
-			done, handled, class := p.streamStep(w, r, ad, streamEvent, m, frame, res, ok, opCancel)
-			if done {
-				return handled, class
-			}
-		}
-	}
+	return p.runStreamPump(r, iss.opCancel, m, frame.tok, evCh,
+		func(res eventResult, ok bool) (done, handled bool, class failover.ErrorClass) {
+			return p.streamStep(w, r, ad, streamEvent, m, frame, res, ok, iss.opCancel)
+		},
+		func() (bool, failover.ErrorClass) { return p.streamIdleAbort(iss.opCancel, w, r, m) })
 }
 
 // streamRejected 上游非 2xx：流未开始即就地读错误体归类，交候选循环统一出口；
 // 不重发第二次请求，429 场景会双重计数上游限流器，计量 stream 列保持客户端意图。
 func (p *Proxy) streamRejected(w http.ResponseWriter, r *http.Request, ad adapter.Adapter,
 	m *meterState, resp *http.Response) (bool, failover.ErrorClass) {
-	return true, p.absorbNon2xx(r, ad, m, resp, readNon2xxBody(resp), false, false)
+	return true, p.absorbNon2xx(r, ad, m, resp, readNon2xxBody(resp), stashNone)
 }
 
 // startEventReader 读帧 goroutine：阻塞读交给它，主 select 才能同时盯超时与断连。
@@ -144,7 +126,8 @@ func (g *firstTokGate) open(p *Proxy, w http.ResponseWriter, m *meterState) {
 // reset 开闸后逐帧重置帧间计时。
 func (g *firstTokGate) reset() { g.idleT.Reset(g.chunkIdle) }
 
-// stopIdle 流出口停表;首 token 计时器由 attemptStream 的 defer 负责,这里只管帧间计时。
+// stopIdle 流出口停表;首 token 计时器由 issueUpstream 的联合回收负责,这里只管帧间计时。
+// 调用点在 runStreamPump 出口(翻译/直通两条流式路径共同出口)。
 func (g *firstTokGate) stopIdle() {
 	if g.idleT != nil {
 		g.idleT.Stop()
@@ -176,7 +159,7 @@ func (p *Proxy) streamStep(w http.ResponseWriter, r *http.Request, ad adapter.Ad
 func (p *Proxy) streamClientGone(opCancel context.CancelFunc, m *meterState,
 	g *firstTokGate) (bool, failover.ErrorClass) {
 	opCancel()
-	m.status = "client_cancel"
+	m.status = statusClientCancel
 	if g.gateOpen {
 		m.est = true
 	}
@@ -184,24 +167,23 @@ func (p *Proxy) streamClientGone(opCancel context.CancelFunc, m *meterState,
 }
 
 // streamIdleAbort 帧间超时即上游僵死，已过首 token 走断言出口，已转发部分按估算。
+// 状态转移与直通域 idle 出口同源(streamIdleAbortState),差异仅断言帧写出(信封分域)。
 func (p *Proxy) streamIdleAbort(opCancel context.CancelFunc, w http.ResponseWriter, r *http.Request,
 	m *meterState) (bool, failover.ErrorClass) {
-	opCancel()
-	m.status, m.class = "error", failover.ClassMidStreamFail
-	m.est = true
+	streamIdleAbortState(opCancel, m)
 	p.writeStreamAbort(w, r, "mid_stream_fail")
 	return true, failover.ClassMidStreamFail
 }
 
 // streamTimeoutFirst 首 token 超时：零输出或未开闸，可换道。
 func (m *meterState) streamTimeoutFirst() (bool, failover.ErrorClass) {
-	m.status, m.class = "error", failover.ClassTimeoutFirst
+	m.status, m.class = statusError, failover.ClassTimeoutFirst
 	return false, failover.ClassTimeoutFirst
 }
 
 // streamMidStreamFail 未开闸的上游断流：零输出，可换道。
 func (m *meterState) streamMidStreamFail() (bool, failover.ErrorClass) {
-	m.status, m.class = "error", failover.ClassMidStreamFail
+	m.status, m.class = statusError, failover.ClassMidStreamFail
 	return false, failover.ClassMidStreamFail
 }
 
@@ -236,7 +218,7 @@ func (p *Proxy) streamReadErr(w http.ResponseWriter, r *http.Request, ad adapter
 		return m.streamMidStreamFail() // 上游断流未过首 token，可换道
 	}
 	// 已过首 token 走断言出口：客户端已收到部分内容，如实断言并计量已发生部分
-	m.status, m.class = "error", failover.ClassMidStreamFail
+	m.status, m.class = statusError, failover.ClassMidStreamFail
 	m.est = true
 	p.writeStreamAbort(w, r, "mid_stream_fail")
 	return true, failover.ClassMidStreamFail
@@ -270,7 +252,7 @@ func (p *Proxy) finishCleanStream(w http.ResponseWriter, ad adapter.Adapter, m *
 		fz.finishClean() // 翻译 wrapper 合成协议终态，如 Gemini 终帧或 message_delta+stop
 	} else {
 		// 裸 chat writer 补 [DONE] 干净收尾，上游无终止标记时契约由网关兑现
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		_, _ = w.Write([]byte(sseDoneFrame))
 		flush(w)
 	}
 	return true
@@ -334,7 +316,7 @@ func (p *Proxy) streamParseErr(w http.ResponseWriter, r *http.Request, m *meterS
 		handled, class := m.streamMidStreamFail()
 		return true, handled, class
 	}
-	m.status, m.class = "error", failover.ClassMidStreamFail
+	m.status, m.class = statusError, failover.ClassMidStreamFail
 	p.writeStreamAbort(w, r, "mid_stream_fail")
 	return true, true, failover.ClassMidStreamFail
 }
@@ -343,7 +325,7 @@ func (p *Proxy) streamParseErr(w http.ResponseWriter, r *http.Request, m *meterS
 func (p *Proxy) streamBudgetAbort(w http.ResponseWriter, r *http.Request, m *meterState,
 	g *firstTokGate, opCancel context.CancelFunc) (bool, bool, failover.ErrorClass) {
 	opCancel()
-	m.status, m.class = "error", failover.ClassCostBudget
+	m.status, m.class = statusError, failover.ClassCostBudget
 	if len(m.usageFrames) == 0 {
 		m.est = true
 	}
@@ -412,7 +394,7 @@ func (p *Proxy) writeStreamAbortCode(w http.ResponseWriter, r *http.Request, typ
 	if err != nil {
 		return
 	}
-	_, _ = w.Write([]byte(sseDataPrefix + string(b) + "\n\ndata: [DONE]\n\n"))
+	_, _ = w.Write([]byte(sseDataPrefix + string(b) + "\n\n" + sseDoneFrame))
 	flush(w)
 }
 

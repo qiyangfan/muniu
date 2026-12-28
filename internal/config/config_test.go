@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/solvela/muniu/internal/adapter"
+	"github.com/solvela/muniu/internal/metering"
 )
 
 func writeTemp(t *testing.T, content string) string {
@@ -1436,6 +1437,10 @@ metering:
 	if cfg.Metering.BufferCapacity != 1_000_000 {
 		t.Fatalf("buffer_capacity 缺省应物化为 1_000_000, 实得 %d", cfg.Metering.BufferCapacity)
 	}
+	// settlement 缺省须在 validate 期物化为 metering.DefaultSettlement（消费方不再各自兜底）
+	if cfg.Metering.Settlement != metering.DefaultSettlement {
+		t.Fatalf("settlement 缺省应物化为 %s, 实得 %s", metering.DefaultSettlement, cfg.Metering.Settlement)
+	}
 	// 显式声明时原样保留
 	cfg, err = mustLoad("  buffer_capacity: 4096\n")
 	if err != nil {
@@ -1443,6 +1448,14 @@ metering:
 	}
 	if cfg.Metering.BufferCapacity != 4096 {
 		t.Fatalf("显式 buffer_capacity 应原样保留, 实得 %d", cfg.Metering.BufferCapacity)
+	}
+	// settlement 小写在 validate 期归一为大写（main.go 直读,装配层不再 ToUpper）
+	cfg, err = mustLoad("  settlement: usd\n")
+	if err != nil {
+		t.Fatalf("小写 settlement 应通过: %v", err)
+	}
+	if cfg.Metering.Settlement != "USD" {
+		t.Fatalf("settlement 应大写归一为 USD, 实得 %s", cfg.Metering.Settlement)
 	}
 	// 物化后缺省值仍须满足 ≥ flush_batch 约束
 	_, err = mustLoad("  flush_batch: 2_000_000\n")

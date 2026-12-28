@@ -17,6 +17,8 @@ import (
 	"net/url"
 	"sync"
 	"time"
+
+	"github.com/solvela/muniu/internal/obskit"
 )
 
 // Config OAuth 端点声明(装配层从 muniu.yaml `oauth:` 段映射);空段 = 授权流与刷新关闭。
@@ -208,7 +210,7 @@ func (f *Flow) tokenRequest(ctx context.Context, body map[string]any) (TokenPair
 		return TokenPair{}, fmt.Errorf("oauth: token 端点请求失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, obskit.RespLimit))
 	if err != nil {
 		return TokenPair{}, fmt.Errorf("oauth: 读 token 响应: %w", err)
 	}

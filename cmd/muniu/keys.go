@@ -184,7 +184,7 @@ func keysRevoke(db *sql.DB, args []string, stdout, stderr io.Writer) int {
 	}
 	// CLI 与网关是两个进程，无法直清网关的鉴权缓存，故如实说明收敛时长而不承诺立即失效。
 	_, _ = fmt.Fprintf(stdout, "已吊销 %d 把 key(prefix=%s);运行中网关的鉴权缓存至多 %s 内收敛。\n",
-		n, args[0], (10 * time.Second).String())
+		n, args[0], auth.DefaultVerifierTTL.String())
 	return 0
 }
 
@@ -231,7 +231,7 @@ func keysToggle(db *sql.DB, args []string, disable bool, stdout, stderr io.Write
 		action = "已停用"
 	}
 	_, _ = fmt.Fprintf(stdout, "%s key(prefix=%s);运行中网关的鉴权缓存至多 %s 内收敛。\n",
-		action, rec.Prefix, (10 * time.Second).String())
+		action, rec.Prefix, auth.DefaultVerifierTTL.String())
 	return 0
 }
 

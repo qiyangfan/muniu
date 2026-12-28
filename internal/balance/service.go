@@ -198,17 +198,31 @@ func (s *Service) evaluateProvider(ctx context.Context, provider string) {
 	if perr := store.PruneBalanceKeys(ctx, s.opts.DB, provider, keep); perr != nil {
 		s.log.Error("余额残留 key 清理失败", "provider", provider, "error_detail", perr.Error())
 	}
+	// 快照单读分发给源错误判定/估算/骤降转移三处:此前 evaluateSourceError、observe、
+	// cliffTransitionsOf 各读一次(单渠道一次评估读库 3 次);读失败则本轮观测面整体让路
+	//(源错误判定在旧实现同样跳过,估算以零估算推进也只会产生无判据的状态保持)。
+	failedAll, hasFailureInfo := true, false
 	if binding.Querier != nil {
-		s.queryPhase(ctx, provider, binding, now)
+		failedAll, hasFailureInfo = s.queryPhase(ctx, provider, binding, now)
 	}
-	s.estimateAndAlert(ctx, provider, binding, now)
+	rows, rerr := store.ListBalanceSnapshots(ctx, s.opts.DB, provider)
+	if rerr != nil {
+		s.log.Error("余额快照读取失败", "provider", provider, "error_detail", rerr.Error())
+		return
+	}
+	if hasFailureInfo {
+		s.evaluateSourceError(ctx, provider, failedAll, rows, now)
+	}
+	s.estimateAndAlert(ctx, provider, binding, rows, now)
 }
 
 // queryPhase 逐目标查询落库;渠道级失败=全部目标失败(单 key 失败不牵连)。
-func (s *Service) queryPhase(ctx context.Context, provider string, binding ChannelBinding, now time.Time) {
+// 返回 failedAll 供源错误判定;hasFailureInfo=false 表示本轮无任何查询成败信息
+// (全部 key 禁用:不得解除既有 source_error 态)。
+func (s *Service) queryPhase(ctx context.Context, provider string, binding ChannelBinding, now time.Time) (bool, bool) {
 	targets := targetsOf(binding)
 	if len(targets) == 0 {
-		return // 全部 key 禁用:无查询即无成败信息,不得解除既有 source_error 态
+		return true, false // 无查询即无成败信息,不得解除既有 source_error 态
 	}
 	failedAll := true
 	for _, tgt := range targets {
@@ -218,9 +232,9 @@ func (s *Service) queryPhase(ctx context.Context, provider string, binding Chann
 		if err != nil {
 			class := classifyQueryErr(err)
 			s.log.Warn("余额查询失败", "provider", provider, "key_id", tgt.ID,
-				"error_class", string(class), "error_detail", err.Error())
+				"error_class", class, "error_detail", err.Error())
 			if serr := store.RecordBalanceFailure(ctx, s.opts.DB, provider,
-				tgt.ID, binding.Kind, string(class), now); serr != nil {
+				tgt.ID, binding.Kind, class, now); serr != nil {
 				s.log.Error("余额失败留痕落库失败", "provider", provider, "error_detail", serr.Error())
 			}
 			continue
@@ -246,7 +260,7 @@ func (s *Service) queryPhase(ctx context.Context, provider string, binding Chann
 			s.opts.OnKeyEvaluated(provider, tgt.ID, *credits <= 0, now)
 		}
 	}
-	s.evaluateSourceError(ctx, provider, failedAll, now)
+	return failedAll, true
 }
 
 // targetsOf 查询目标:Bearer 源逐 key(跳过禁用,401 禁用键查询必然失败徒增噪音);
@@ -268,9 +282,9 @@ func targetsOf(binding ChannelBinding) []ChannelKey {
 // 渠道级连续计数 = 各 key 行失败计数的最小值(全部 key 同步失败才推进)。
 const ruleKeySourceError = "source_error"
 
-func (s *Service) evaluateSourceError(ctx context.Context, provider string, failedAll bool, now time.Time) {
-	rows, err := store.ListBalanceSnapshots(ctx, s.opts.DB, provider)
-	if err != nil || len(rows) == 0 {
+func (s *Service) evaluateSourceError(ctx context.Context, provider string, failedAll bool,
+	rows []store.BalanceSnapshot, now time.Time) {
+	if len(rows) == 0 {
 		return
 	}
 	minF := rows[0].ConsecutiveFailures
@@ -311,13 +325,10 @@ func (s *Service) evaluateSourceError(ctx context.Context, provider string, fail
 }
 
 // observe 单渠道观测合成:逐 key 快照 − 快照后消耗(币种一致才衰减)+ 燃速窗口聚合;
-// 估算与总览共用,保证两处口径单源。
-func (s *Service) observe(ctx context.Context, provider string, now time.Time) (Estimate, []KeyBalance) {
-	rows, err := store.ListBalanceSnapshots(ctx, s.opts.DB, provider)
-	if err != nil {
-		s.log.Error("余额快照读取失败", "provider", provider, "error_detail", err.Error())
-		return Estimate{}, nil
-	}
+// 估算与总览共用,保证两处口径单源。rows 由调用方单读传入(evaluateProvider 评估循环 /
+// overview 分桶),本函数零快照读库。
+func (s *Service) observe(ctx context.Context, provider string, rows []store.BalanceSnapshot,
+	now time.Time) (Estimate, []KeyBalance) {
 	keys := make([]KeyBalance, 0, len(rows))
 	for _, r := range rows {
 		kb := KeyBalance{KeyID: r.KeyID, Currency: r.Currency}
@@ -400,15 +411,10 @@ func (s *Service) spikeRatioOf(ctx context.Context, provider string, est Estimat
 
 // cliffTransitionsOf 逐 key 相邻转移集(骤降判据):仅 Bearer 查询源参与——manual 人工录入
 // 天然跳变、云账务有月账单周期性大跌,均不适用;转移取快照行的 prev_* 平移列,
-// 由查询成功写入时平移维护,失败查询不产生新转移。
-func (s *Service) cliffTransitionsOf(ctx context.Context, provider string,
-	binding ChannelBinding) map[string]CliffTransition {
+// 由查询成功写入时平移维护,失败查询不产生新转移。rows 由调用方单读传入。
+func (s *Service) cliffTransitionsOf(provider string, binding ChannelBinding,
+	rows []store.BalanceSnapshot) map[string]CliffTransition {
 	if s.opts.DropRatioMilli <= 0 || !IsBearer(binding.Kind) {
-		return nil
-	}
-	rows, err := store.ListBalanceSnapshots(ctx, s.opts.DB, provider)
-	if err != nil {
-		s.log.Error("骤降转移快照读取失败", "provider", provider, "error_detail", err.Error())
 		return nil
 	}
 	out := make(map[string]CliffTransition, len(rows))
@@ -428,10 +434,11 @@ func (s *Service) cliffTransitionsOf(ctx context.Context, provider string,
 }
 
 // estimateAndAlert 燃速估算 → 状态机 → 全量状态落库 + 发射。
-func (s *Service) estimateAndAlert(ctx context.Context, provider string, binding ChannelBinding, now time.Time) {
-	est, _ := s.observe(ctx, provider, now)
+func (s *Service) estimateAndAlert(ctx context.Context, provider string, binding ChannelBinding,
+	rows []store.BalanceSnapshot, now time.Time) {
+	est, _ := s.observe(ctx, provider, rows, now)
 	prev := s.prevStates(ctx, provider)
-	cliffTrans := s.cliffTransitionsOf(ctx, provider, binding)
+	cliffTrans := s.cliffTransitionsOf(provider, binding, rows)
 	cliffKeys := make([]string, 0, len(cliffTrans))
 	for k := range cliffTrans {
 		cliffKeys = append(cliffKeys, k)
@@ -502,16 +509,15 @@ func EventKey(provider, ruleKey string) string {
 	}
 }
 
-func classifyQueryErr(err error) Class {
-	// 先判链上的截止/取消:网络层错误经 %w 包装,ctx 超时穿透到此处
-	if errors.Is(err, context.DeadlineExceeded) {
-		return ClassTimeout
+// classifyQueryErr 查询失败归类:错误信封单源 *obskit.Error 后,超时/网络在取数与
+// 签名请求包装点(obskit.NewRequestError)已定类,此处只读信封;无信封错误(理论不可达)
+// 沿旧缺省归网络故障。
+func classifyQueryErr(err error) string {
+	var oe *obskit.Error
+	if errors.As(err, &oe) {
+		return oe.Class
 	}
-	var qe *QueryError
-	if errors.As(err, &qe) {
-		return qe.Class
-	}
-	return ClassNetwork
+	return obskit.ClassNetwork
 }
 
 // Settlement 结算币种(燃速计价币种,总览透出供前端口径标注)。

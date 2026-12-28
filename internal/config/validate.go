@@ -30,11 +30,10 @@ func supportedAdapters(types []string) map[string]bool {
 	return m
 }
 
-// logLevel / logFormat / currency 枚举。
+// logLevel / logFormat 枚举;币种取值域单源 metering.ValidCurrency(原静态枚举已删,消除双源)。
 var (
-	logLevels     = map[string]bool{"debug": true, "info": true, "warn": true, "error": true}
-	logForms      = map[string]bool{"json": true, "text": true}
-	legalCurrency = map[string]bool{"CNY": true, "USD": true} // 取值域单源 metering.ValidCurrency，此处仅静态枚举供遍历
+	logLevels = map[string]bool{"debug": true, "info": true, "warn": true, "error": true}
+	logForms  = map[string]bool{"json": true, "text": true}
 )
 
 // envNamePattern 凭证环境变量引用名形态(与 keys[].env 同纪律:存名不存值)。
@@ -157,7 +156,19 @@ func (c *Config) validateMetering(add problemAdder) {
 			m.Sink = "local"
 		}
 	}
+	// settlement 缺省与大写归一在此物化，消费方(main.go)不再各自兜底；
+	// 取值校验仍在 validatePricing 与异币种汇率检查同段（调用顺序即问题聚合顺序）。
+	materializeSettlement(&m.Settlement)
 	validateMeteringSink(c.ControlPlane.Managed(), m.Sink, m.BufferCapacity, m.FlushBatch, add)
+}
+
+// materializeSettlement 本位币缺省与大写归一物化；空值取缺省，非空统一大写。
+func materializeSettlement(settlement *string) {
+	if *settlement == "" {
+		*settlement = metering.DefaultSettlement
+		return
+	}
+	*settlement = strings.ToUpper(*settlement)
 }
 
 // validateMeteringSink sink 取值与 control 形态下的容量约束。
@@ -663,14 +674,12 @@ func (c *Config) validateModelRoutes(add problemAdder) {
 }
 
 // validatePricing 本位币与价目/图片价目:异币种必须配汇率,时间窗倍率走 metering 解析器。
+// settlement 缺省与大写归一已在 validateMetering 物化,此处只做取值校验。
 func (c *Config) validatePricing(add problemAdder) {
 	// 本位币 settlement 为 credit 锚定点；异币种价目必须配置汇率，禁止静默混币种
-	settlement := strings.ToUpper(c.Metering.Settlement)
-	if settlement == "" {
-		settlement = metering.DefaultSettlement
-	}
+	settlement := c.Metering.Settlement
 	if !metering.ValidSettlement(settlement) {
-		add("metering.settlement 非法 %q(允许 CNY|USD)", c.Metering.Settlement)
+		add("metering.settlement 非法 %q(允许 CNY|USD)", settlement)
 	}
 	c.validateImagePricing(settlement, add)
 	c.validateModelPricing(settlement, add)
@@ -714,8 +723,9 @@ func (c *Config) validateModelPricing(settlement string, add problemAdder) {
 }
 
 // validateQuoteCurrency 报价币种合法性;异币种必须配置汇率(省略币种按本位币)。
+// 币种白名单单源 metering.ValidCurrency(原 config 本地枚举已删)。
 func validateQuoteCurrency(alias, currency, settlement string, fxMilli int64, add problemAdder) {
-	if !legalCurrency[strings.ToUpper(currency)] {
+	if !metering.ValidCurrency(strings.ToUpper(currency)) {
 		add("pricing[%s] currency 非法 %q(允许 CNY|USD)", alias, currency)
 	}
 	quoteCur := strings.ToUpper(currency)
@@ -920,7 +930,7 @@ func validateBearerBalance(i int, p Provider, src string, add problemAdder) {
 		if src != balance.SourceBillingCompat {
 			add("providers[%d](%s) balance.currency 仅 manual/billing-compat 源声明(%s 币种由上游响应决定)",
 				i, p.Name, src)
-		} else if !legalCurrency[strings.ToUpper(b.Currency)] {
+		} else if !metering.ValidCurrency(strings.ToUpper(b.Currency)) {
 			add("providers[%d](%s) balance.currency 非法 %q(billing-compat 可选声明,允许 CNY|USD,缺省 USD)",
 				i, p.Name, b.Currency)
 		}
@@ -931,7 +941,7 @@ func validateBearerBalance(i int, p Provider, src string, add problemAdder) {
 // validateManualBalance manual 源:币种必填,云账务凭证字段拒收。
 func validateManualBalance(i int, p Provider, add problemAdder) {
 	b := p.Balance
-	if !legalCurrency[strings.ToUpper(b.Currency)] {
+	if !metering.ValidCurrency(strings.ToUpper(b.Currency)) {
 		add("providers[%d](%s) balance.currency 非法 %q(manual 源必填,允许 CNY|USD)", i, p.Name, b.Currency)
 	}
 	rejectCloudCreds(i, p, add)

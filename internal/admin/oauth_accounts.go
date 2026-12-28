@@ -1,9 +1,10 @@
 // OAuth 订阅账号管理端点(oauth-subscription-lane 契约):列表(脱敏)/手动录入/删除
 // (引用校验)/授权发起/回调换 token。凭据值任何响应不回原文(明文落库事实由列表 meta
-// 披露);操作审计由 auditOperators 中间件统一覆盖(非 GET)。
+// 披露);非 GET 操作审计由 auditOperators 中间件统一覆盖,回调是 GET 在处理器内显式留痕。
 package admin
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
@@ -13,10 +14,14 @@ import (
 
 	"uuid"
 
+	"github.com/solvela/muniu/internal/logging"
 	"github.com/solvela/muniu/internal/oauth"
 	"github.com/solvela/muniu/internal/protocol"
 	"github.com/solvela/muniu/internal/store"
 )
+
+// defaultOAuthProviderType 未声明 provider_type 时的缺省订阅提供方(录入与回调落库同源)。
+const defaultOAuthProviderType = "claude"
 
 // oauthAccountIDRe 账号 ID 形态:配置引用主键,限定可读字符防注入路径/日志混淆。
 var oauthAccountIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
@@ -75,7 +80,7 @@ func oauthAccountsList(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		rows, err := store.ListOAuthAccounts(r.Context(), d.DB)
 		if err != nil {
-			writeAdminError(w, r, 500, protocol.TypeInternal, "oauth_list_failed", "账号列表读取失败")
+			respondErr(d, w, r, err, "oauth_list_failed")
 			return
 		}
 		now := time.Now()
@@ -137,7 +142,7 @@ func oauthAccountsCreate(d Deps) http.HandlerFunc {
 		}
 		pt := strings.TrimSpace(req.ProviderType)
 		if pt == "" {
-			pt = "claude"
+			pt = defaultOAuthProviderType
 		}
 		now := time.Now()
 		exp, perr := oauthAccountExpiry(req.ExpiresAt)
@@ -160,7 +165,7 @@ func oauthAccountsCreate(d Deps) http.HandlerFunc {
 				writeAdminError(w, r, 409, protocol.TypeBadRequest, "oauth_account_exists", "账号已存在: "+id)
 				return
 			}
-			writeAdminError(w, r, 500, protocol.TypeInternal, "internal", "账号创建失败")
+			respondErr(d, w, r, err, "internal")
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "id": id})
@@ -199,7 +204,7 @@ func oauthAccountDelete(d Deps) http.HandlerFunc {
 				writeAdminError(w, r, 404, protocol.TypeNotFound, "oauth_account_not_found", "账号不存在: "+id)
 				return
 			}
-			writeAdminError(w, r, 500, protocol.TypeInternal, "internal", "账号删除失败")
+			respondErr(d, w, r, err, "internal")
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "id": id})
@@ -228,7 +233,8 @@ func oauthAuthorize(d Deps) http.HandlerFunc {
 		}
 		u, err := d.OAuthFlow.Begin(strings.TrimSpace(req.AccountID))
 		if err != nil {
-			writeAdminError(w, r, 500, protocol.TypeInternal, "oauth_begin_failed", err.Error())
+			// Begin 失败携带内部细节(配置缺失/上游不可达),归一出口 + 细节只进日志
+			respondErr(d, w, r, err, "oauth_begin_failed")
 			return
 		}
 		writeJSON(w, 200, map[string]any{"authorize_url": u})
@@ -238,7 +244,7 @@ func oauthAuthorize(d Deps) http.HandlerFunc {
 // oauthCallbackRow 回调换得的凭据落库行；重授权与新建共用同一形态。
 func oauthCallbackRow(id string, pair oauth.TokenPair, exp, now time.Time) store.OAuthAccountRow {
 	return store.OAuthAccountRow{
-		ID: id, ProviderType: "claude", Status: store.OAuthStatusActive,
+		ID: id, ProviderType: defaultOAuthProviderType, Status: store.OAuthStatusActive,
 		AccessToken: pair.AccessToken, RefreshToken: pair.RefreshToken,
 		ExpiresAt: exp, CreatedAt: now, UpdatedAt: now,
 	}
@@ -246,23 +252,27 @@ func oauthCallbackRow(id string, pair oauth.TokenPair, exp, now time.Time) store
 
 // reauthorizeAccount 重授权既有账号：凭据回写 + 状态恢复 active(刷新器终态的唯一恢复路径);
 // 目标账号不存在 → 以声明 ID 落库创建(对配置预引用账号发起授权是合法路径)。
+// 返回是否成功落库(失败已写信封),供回调审计归因。
 func reauthorizeAccount(
 	d Deps, w http.ResponseWriter, r *http.Request,
 	accountID string, pair oauth.TokenPair,
 	exp, now time.Time,
-) {
+) bool {
 	uerr := store.UpdateOAuthAccountTokens(r.Context(), d.DB, accountID, pair.AccessToken, pair.RefreshToken, exp, now)
 	switch {
 	case uerr == nil:
 		writeJSON(w, 200, map[string]any{"ok": true, "id": accountID, "mode": "reauthorize"})
+		return true
 	case errors.Is(uerr, store.ErrOAuthAccountNotFound):
 		if cerr := store.CreateOAuthAccount(r.Context(), d.DB, oauthCallbackRow(accountID, pair, exp, now)); cerr != nil {
-			writeAdminError(w, r, 500, protocol.TypeInternal, "internal", "账号创建失败: "+accountID)
-			return
+			respondErr(d, w, r, cerr, "internal")
+			return false
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "id": accountID, "mode": "created"})
+		return true
 	default:
-		writeAdminError(w, r, 500, protocol.TypeInternal, "internal", "账号凭据回写失败: "+accountID)
+		respondErr(d, w, r, uerr, "internal")
+		return false
 	}
 }
 
@@ -270,12 +280,14 @@ func oauthCallback(d Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if d.OAuthFlow == nil {
 			writeAdminError(w, r, 400, protocol.TypeBadRequest, "oauth_disabled", "OAuth 授权流未配置")
+			auditOAuthCallback(d, r, "", "denied", "oauth_disabled")
 			return
 		}
 		code := r.URL.Query().Get("code")
 		state := r.URL.Query().Get("state")
 		if code == "" || state == "" {
 			writeAdminError(w, r, 400, protocol.TypeBadRequest, "bad_request", "回调缺 code 或 state")
+			auditOAuthCallback(d, r, "", "denied", "missing_params")
 			return
 		}
 		pair, accountID, err := d.OAuthFlow.Exchange(r.Context(), state, code)
@@ -283,28 +295,65 @@ func oauthCallback(d Deps) http.HandlerFunc {
 			if errors.Is(err, oauth.ErrStateInvalid) {
 				writeAdminError(w, r, 400, protocol.TypeBadRequest, "oauth_state_invalid",
 					"state 非法、过期或已使用(重放拒绝)")
+				auditOAuthCallback(d, r, "", "denied", "state_invalid")
 				return
 			}
-			writeAdminError(w, r, 502, protocol.TypeUpstreamError, "oauth_exchange_failed", err.Error())
+			// 换码失败携带上游端点细节,归一 message + 细节只进日志
+			d.Logger.Warn("OAuth 回调换码失败", "request_id", logging.RequestIDFrom(r.Context()),
+				"error_detail", err.Error())
+			writeAdminError(w, r, 502, protocol.TypeUpstreamError, "oauth_exchange_failed",
+				"token 端点换取失败,请重新授权")
+			auditOAuthCallback(d, r, "", "denied", "exchange_failed")
 			return
 		}
 		if pair.RefreshToken == "" {
 			// 与手动录入同一校验口径:空 RT 账号入库后首轮刷新即空凭据重探或误判终态(评审域二 P1 协同)
 			writeAdminError(w, r, 502, protocol.TypeUpstreamError, "oauth_exchange_failed",
 				"token 端点响应缺 refresh_token,凭据不落库,请重新授权")
+			auditOAuthCallback(d, r, accountID, "denied", "missing_refresh_token")
 			return
 		}
 		now := time.Now()
 		exp := now.Add(pair.ExpiresIn)
 		if accountID != "" {
-			reauthorizeAccount(d, w, r, accountID, pair, exp, now)
+			if ok := reauthorizeAccount(d, w, r, accountID, pair, exp, now); ok {
+				auditOAuthCallback(d, r, accountID, "ok", "")
+			} else {
+				auditOAuthCallback(d, r, accountID, "denied", "persist_failed")
+			}
 			return
 		}
 		id := uuid.NewV7().String()
 		if cerr := store.CreateOAuthAccount(r.Context(), d.DB, oauthCallbackRow(id, pair, exp, now)); cerr != nil {
-			writeAdminError(w, r, 500, protocol.TypeInternal, "internal", "账号创建失败")
+			respondErr(d, w, r, cerr, "internal")
+			auditOAuthCallback(d, r, id, "denied", "persist_failed")
 			return
 		}
+		auditOAuthCallback(d, r, id, "ok", "")
 		writeJSON(w, 200, map[string]any{"ok": true, "id": id, "mode": "created"})
+	}
+}
+
+// auditOAuthCallback 记录订阅账号授权回调结果:回调是 GET,不经过 auditOperators 变更
+// 审计,必须在此显式留痕(与 federation.auditOIDCLogin 同款写入姿势,失败仅记日志不影响
+// 主流程)。凭据与 token 值绝不入 detail,只记 provider/账号 id/固定原因码。
+func auditOAuthCallback(d Deps, r *http.Request, accountID, outcome, reason string) {
+	if d.DB == nil {
+		return
+	}
+	detail, _ := json.Marshal(map[string]string{"provider": defaultOAuthProviderType, "reason": reason})
+	a := store.AdminAudit{
+		ID:        uuid.NewV7().String(),
+		RequestID: logging.RequestIDFrom(r.Context()),
+		ActorKind: ActorKindFederated,
+		ActorName: defaultOAuthProviderType,
+		Action:    "oauth.callback",
+		TargetID:  accountID,
+		Outcome:   outcome,
+		Detail:    string(detail),
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := store.AppendAdminAudit(r.Context(), d.DB, a); err != nil {
+		d.Logger.Error("OAuth 回调审计写入失败", "request_id", a.RequestID, "error_detail", err.Error())
 	}
 }

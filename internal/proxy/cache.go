@@ -49,7 +49,7 @@ func (p *Proxy) lookupCacheFor(tenantID string, r *http.Request,
 	}
 	// 带工具的请求不参与缓存：二级语义检索按 messages 向量全局 TopK，无法感知 tools 差异，
 	// 不同工具定义的同义请求会错拿彼此答案。宁缺勿错，键级 tools 指纹拦不住向量检索。
-	if len(req.Tools) > 0 && string(req.Tools) != "null" {
+	if validUsageRaw(req.Tools) {
 		return skip()
 	}
 	if !semantic.TemperatureAdmissible(req.Temperature) {
@@ -142,7 +142,7 @@ func cacheReplayable(res *semantic.LookupResult, nat *inboundNative, stream bool
 		res.NativeProto == string(nat.proto) && nativeFormCompatible(res.NativeForm, stream) {
 		return true
 	}
-	return len(res.Response) > 0 && string(res.Response) != "null"
+	return validUsageRaw(res.Response)
 }
 
 // 缓存表单标记，用于原生体回放的表单兼容判定。
@@ -231,7 +231,7 @@ func (p *Proxy) replayStream(w http.ResponseWriter, r *http.Request, res *semant
 	}
 	_, _ = w.Write([]byte(`data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n"))
 	flush(w)
-	_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	_, _ = w.Write([]byte(sseDoneFrame))
 	flush(w)
 }
 
@@ -276,7 +276,7 @@ func (p *Proxy) recordCacheHit(r *http.Request, req *protocol.ChatRequest,
 	p.pipeline.Submit(metering.NewRow(metering.RowParams{
 		RequestID: loggingRequestID(r.Context()), TenantID: tenantID, APIKeyID: apiKeyID,
 		Provider: "semantic-cache", ModelAlias: req.Model, UpstreamModel: "semantic-cache",
-		Stream: req.Stream, Status: "ok",
+		Stream: req.Stream, Status: statusOK.String(),
 		Usage: usageOf(res), Currency: metering.DefaultSettlement, TotalMs: time.Since(hitStart).Milliseconds(),
 	}))
 	// 命中行同入 token 流向序列，口径同落账行：cached 恒 0，provider=semantic-cache

@@ -1,12 +1,8 @@
 // 查看已接入供应商状态并复制官方端点配置。
-import { useEffect, useState } from "react";
-import {
-  api,
-  type ProviderInfo,
-  type ProviderPreset,
-  type UpstreamHealthProvider,
-} from "../lib/api";
+import { useCallback, useEffect, useState } from "react";
+import { api, type ProviderPreset, type UpstreamHealthProvider } from "../lib/api";
 import { errorMessage } from "../lib/utils";
+import { useApiQuery } from "../lib/use-api-query";
 import { Badge } from "../components/ui/badge";
 import { StatusBadge, type StatusMeta } from "../components/status-badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../components/ui/card";
@@ -222,42 +218,42 @@ function PresetCatalog() {
 // ---------- 已接入拓扑健康 ----------
 
 export default function Providers() {
-  const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  // 主列表读走 useApiQuery 单源:loaded 与加载错误由 hook 承载,
+  // 区分加载中与空数据、避免请求完成前显示空状态的纪律由此成为默认形态。
+  const fetchProviders = useCallback(() => api.providers().then((r) => r.providers), []);
+  const list = useApiQuery(fetchProviders);
+  const providers = list.data ?? [];
   const [healthByProvider, setHealthByProvider] = useState<Record<string, UpstreamHealthProvider>>(
     {},
   );
-  const [err, setErr] = useState("");
-  // 区分加载中与空数据，避免请求完成前显示空状态。
-  const [loaded, setLoaded] = useState(false);
   useEffect(() => {
-    api
-      .providers()
-      .then((r) => {
-        setProviders(r.providers);
-        setErr("");
-      })
-      .catch((e) => setErr(errorMessage(e)))
-      .finally(() => setLoaded(true));
-    // 健康观测未启用时端点返回 enabled=false,不渲染任何健康元素
+    // 健康观测未启用时端点返回 enabled=false,不渲染任何健康元素;辅助读取静默降级。
+    let cancelled = false;
     api
       .upstreamHealth()
       .then((r) => {
+        if (cancelled) return;
         const map: Record<string, UpstreamHealthProvider> = {};
         for (const pv of r.providers ?? []) {
           if (pv.provider != null) map[pv.provider] = pv;
         }
         setHealthByProvider(map);
       })
-      .catch(() => setHealthByProvider({}));
+      .catch(() => {
+        if (!cancelled) setHealthByProvider({});
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
   return (
     <div className="space-y-4">
       <section className="space-y-3">
         {/* 供应商状态区块标题。 */}
         <CardTitle as="h2">已接入供应商</CardTitle>
-        {err ? (
-          <ErrorAlert text={`加载失败:${err}`} />
-        ) : !loaded ? (
+        {list.err ? (
+          <ErrorAlert text={`加载失败:${list.err}`} />
+        ) : !list.loaded ? (
           <div className="grid gap-4 md:grid-cols-2">
             <Skeleton className="h-28" />
             <Skeleton className="h-28" />

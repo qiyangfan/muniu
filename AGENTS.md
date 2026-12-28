@@ -73,7 +73,7 @@ docs/             ROADMAP/design/adr/plans/conventions
 muniu.example.yaml 配置样例(真实 muniu.yaml 已 gitignore)
 ```
 
-包依赖方向(禁止循环):`protocol` 是 DTO 单源 ← `adapter`/`proxy` ← 编排层;`store` 只被 `metering`/`auth`/`tenant` 消费;`testkit` 只进测试构建。
+包依赖方向(禁止循环):`protocol` 是 DTO 单源 ← `adapter`/`proxy` ← 编排层;`store` 为 SQLite 仓储,消费方以 `internal/store/store.go` 包注释清单为准(admin/auth/balance/breakglass/control/metering/quota/ratelimit/semantic + cmd 装配),按表归属使用——跨域读表(如 quota 读 balance 快照)须在 store 层以具名查询函数封装;`keypool`/`health`/`failover`/`oauth`/`alerting`/`protocol`/`adapter` 不直触 store(经装配回调/接口);`testkit` 只进测试构建。
 
 ## HANDOFF 维护纪律
 

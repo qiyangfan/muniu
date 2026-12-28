@@ -71,9 +71,7 @@ func TestTenantScope_Keys读写收敛(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetAdminPrincipalScope(ctx, d.DB, p.Subject, "TENANT", []string{t1}); err != nil {
-		t.Fatal(err)
-	}
+	grantPrincipalScope(t, d.DB, p.Subject, "TENANT", []string{t1})
 
 	rr := serve(h, jsonSessionRequest(t, http.MethodGet, "/admin/v1/keys", "", token))
 	if rr.Code != 200 || !strings.Contains(rr.Body.String(), k1.ID) || strings.Contains(rr.Body.String(), k2.ID) {
@@ -164,9 +162,7 @@ func TestTenantScope_Usage聚合收敛(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetAdminPrincipalScope(ctx, d.DB, p.Subject, "TENANT", []string{t1, t2}); err != nil {
-		t.Fatal(err)
-	}
+	grantPrincipalScope(t, d.DB, p.Subject, "TENANT", []string{t1, t2})
 	day := now.Format("2006-01-02")
 
 	rr := serve(h, jsonSessionRequest(t, http.MethodGet, "/admin/v1/usage?group_by=day", "", token))
@@ -264,9 +260,7 @@ func TestTenantScope_Admins授予契约(t *testing.T) {
 	}
 
 	// TENANT actor 调用授予接口:路由 global-only 直接 403。
-	if err := store.SetAdminPrincipalScope(ctx, d.DB, p.Subject, "TENANT", []string{t1}); err != nil {
-		t.Fatal(err)
-	}
+	grantPrincipalScope(t, d.DB, p.Subject, "TENANT", []string{t1})
 	if rr = serve(h, jsonSessionRequest(t, http.MethodPatch, opPath, `{"tenant_ids":["`+t2+`"]}`, opToken)); rr.Code != 403 {
 		t.Fatalf("TENANT actor 授予必须 403: %d %s", rr.Code, rr.Body.String())
 	}

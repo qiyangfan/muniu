@@ -94,6 +94,27 @@ type PreparedTopology struct {
 	newClients     []*http.Client
 }
 
+// assembleSnapshot 拓扑快照 11 字段字面量的单点声明:引导装配(New)与热替换候选
+// (PrepareTopology)共用;声明表(nativeResps/authModes/quotaKinds/quotaRevs)统一由
+// providers 派生,新增快照字段漏一处即新旧路径视图劈叉。
+func assembleSnapshot(providers []config.Provider, routes map[string][]config.Candidate,
+	pools map[string]*keypool.Pool, adapters map[string]adapter.Adapter,
+	clients map[string]*http.Client, caps []config.ModelCapability) *topologySnapshot {
+	return &topologySnapshot{
+		providers:   providers,
+		routes:      sortRoutes(routes),
+		pools:       pools,
+		adapters:    adapters,
+		clients:     clients,
+		caps:        buildCaps(caps),
+		nativeResps: buildNativeResps(providers),
+		authModes:   buildAuthModes(providers),
+		quotaKinds:  buildQuotaKinds(providers),
+		quotaRevs:   buildQuotaRevisions(providers),
+		loadedAt:    time.Now(),
+	}
+}
+
 // PrepareTopology 校验并构建拓扑，不切换现行快照；失败时新池不生效且可安全丢弃。
 func (p *Proxy) PrepareTopology(cfg Config,
 	buildPool func(config.Provider) (*keypool.Pool, adapter.Adapter, error)) (*PreparedTopology, error) {
@@ -137,19 +158,8 @@ func (p *Proxy) PrepareTopology(cfg Config,
 		}
 	}
 	prep.newClients = newClientsOnly(old.clients, b.clients())
-	prep.snap = &topologySnapshot{
-		providers:   providersOut,
-		routes:      sortRoutes(cfg.Routes),
-		pools:       b.pools(),
-		adapters:    b.adapters(),
-		clients:     b.clients(),
-		caps:        buildCaps(cfg.Capabilities),
-		nativeResps: buildNativeResps(cfg.Providers),
-		authModes:   buildAuthModes(cfg.Providers),
-		quotaKinds:  buildQuotaKinds(cfg.Providers),
-		quotaRevs:   buildQuotaRevisions(cfg.Providers),
-		loadedAt:    time.Now(),
-	}
+	prep.snap = assembleSnapshot(providersOut, cfg.Routes, b.pools(), b.adapters(),
+		b.clients(), cfg.Capabilities)
 	return prep, nil
 }
 

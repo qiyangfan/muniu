@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
@@ -62,7 +63,7 @@ func GetPricing(ctx context.Context, db *sql.DB, alias string) (*PricingRecord, 
 	var windowsJSON string
 	err := row.Scan(&r.Alias, &r.Currency, &r.InputCredits, &r.CachedInputCredits, &r.VisionInputCredits,
 		&r.OutputCredits, &r.Timezone, &windowsJSON, &r.UpdatedAt)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {

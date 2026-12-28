@@ -57,3 +57,22 @@ it("managed 模式隐藏本地写入口并提示只读", async () => {
   await screen.findByText(/managed 模式下价目由锦官统一下发/);
   expect(screen.queryByRole("button", { name: "新增价目" })).toBeNull();
 });
+
+it("managed 判定只认 managed 布尔字段,与 mode 字段解耦", async () => {
+  // 判定同源回归:布尔字段为真即只读,纵使 mode 字段取值不同也不回退写入口。
+  vi.mocked(api.runtimeStatus).mockResolvedValue({
+    mode: "standalone",
+    managed: true,
+  } as Awaited<ReturnType<typeof api.runtimeStatus>>);
+  vi.mocked(api.listPricing).mockResolvedValue({ pricing: [] });
+  render(<Pricing />);
+  await screen.findByText(/managed 模式下价目由锦官统一下发/);
+  expect(screen.queryByRole("button", { name: "新增价目" })).toBeNull();
+});
+
+it("首屏加载中不闪「暂无价目」空态", () => {
+  // 请求挂起时 DataList 须以骨架呈现(loading 显式传递);去掉 loading 传递本用例即红。
+  vi.mocked(api.listPricing).mockImplementation(() => new Promise(() => {}));
+  render(<Pricing />);
+  expect(screen.queryByText("暂无价目")).toBeNull();
+});

@@ -3,8 +3,10 @@ package semantic
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -171,6 +173,38 @@ func TestCache_LRU容量淘汰(t *testing.T) {
 	}
 	if _, hit := c.Lookup(ctx, "t1", "fp-1", []float32{1, 0, 0, 0}); !hit {
 		t.Fatal("fp-1 应保留")
+	}
+}
+
+// TestCache_put与hit并发 race 守卫:put 的 DB 回读在 c.mu 锁外执行(2026-12 修复:
+// 此前回读持锁,拖长 Lookup 命中路径的 LRU 提升临界区),并发写与并发命中不得死锁/
+// 竞态,且并发覆盖写后索引仍可召回(-race 检测数据竞争)。
+func TestCache_put与hit并发(t *testing.T) {
+	emb := &stubEmbedder{vec: []float32{1, 0, 0, 0}}
+	c, _ := newTestCache(t, emb, func(o *Options) { o.Capacity = 8 })
+	ctx := context.Background()
+	body := []byte(`{"choices":[{"message":{"content":"a"},"finish_reason":"stop"}]}`)
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(2)
+		go func(w int) { // 并发 put:同指纹覆盖写 + 各自新指纹
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				_ = c.Store(ctx, "t1", "fp-hot", "a", []float32{1, 0, 0, 0}, body)
+				_ = c.Store(ctx, "t1", fmt.Sprintf("fp-%d-%d", w, i), "a", []float32{1, 0, 0, 0}, body)
+			}
+		}(w)
+		go func() { // 并发 hit:精确指纹与语义检索双路径都走 LRU 提升
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				_, _ = c.Lookup(ctx, "t1", "fp-other", []float32{1, 0, 0, 0})
+			}
+		}()
+	}
+	wg.Wait()
+	// 最终一致:最后一次覆盖写落库后,索引中 hot 指纹仍可召回
+	if _, hit := c.Lookup(ctx, "t1", "fp-hot", []float32{1, 0, 0, 0}); !hit {
+		t.Fatal("并发覆盖写收敛后 fp-hot 应仍可命中")
 	}
 }
 

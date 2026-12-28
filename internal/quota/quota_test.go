@@ -6,6 +6,7 @@ package quota
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/solvela/muniu/internal/keypool"
+	"github.com/solvela/muniu/internal/obskit"
 	"github.com/solvela/muniu/internal/store"
 )
 
@@ -409,6 +411,25 @@ func TestParseUnifiedHeaders_被动捕获解析(t *testing.T) {
 	ws4 := ParseUnifiedHeaders(h4)
 	if len(ws4) != 1 || ws4[0].Kind != "7d" {
 		t.Fatalf("越界窗口应跳过: %+v", ws4)
+	}
+}
+
+// TestQuerier_ctx超时归类timeout 超时与网络故障在额度源的告警/重试语义中不同类;
+// 2026-12 语义修正:quota 侧 ctx 超时此前恒归 network,信封单源 obskit 后与 balance
+// 同口径(timeout)。
+func TestQuerier_ctx超时归类timeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"model_remains":[]}`))
+	}))
+	t.Cleanup(srv.Close)
+	q := &miniMaxQuerier{endpoint: srv.URL + "/v1/token_plan/remains"}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err := q.Query(ctx, "k")
+	var oe *obskit.Error
+	if !errors.As(err, &oe) || oe.Class != obskit.ClassTimeout {
+		t.Fatalf("ctx 超时应归类 timeout, got %v", err)
 	}
 }
 
