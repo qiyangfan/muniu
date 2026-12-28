@@ -27,12 +27,16 @@ services:
       - MUNIU_CONTROL_CLIENT_SECRET=${MUNIU_CONTROL_CLIENT_SECRET}
       - MUNIU_SERVICE_READ_TOKEN=${MUNIU_SERVICE_READ_TOKEN}
     volumes:
-      - ./muniu.cluster.yaml:/muniu.yaml:ro         # 控制面 URL 全指向锦官(见本文件)
+      - ./muniu.cluster.yaml:/app/muniu.yaml:ro     # 控制面 URL 全指向锦官(见本文件)
       - ./control-signing.pem:/etc/muniu/control-signing.pem:ro   # 锦官快照验签公钥
+    tmpfs:
+      - /app/data:uid=65532,gid=65532,mode=0700
     depends_on: [redis]
     # 副本本地 SQLite 仅承载计量缓冲(可重放可丢弃);生产建议挂本地盘而非共享卷
   muniu-b:
     <<: *muniu
+    tmpfs:
+      - /app/data:uid=65532,gid=65532,mode=0700
 
   control-plane:                                    # 锦官(或任意实现同契约端点的控制面)
     image: ghcr.io/qiyangfan/jinguan:latest         # 占位:本地构建或替换为实际发布镜像

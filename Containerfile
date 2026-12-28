@@ -4,4 +4,5 @@
 FROM scratch
 COPY dist/muniu-linux-arm64 /usr/local/bin/muniu
 WORKDIR /app
+USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/muniu"]

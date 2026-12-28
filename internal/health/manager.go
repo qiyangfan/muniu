@@ -75,8 +75,9 @@ type Manager struct {
 	stop   chan struct{}
 	// stopOnce Close 幂等护栏:双调 Close(正常关停 + 超时兜底路径并发触发)不得对
 	// 已关闭的 stop 通道二次 close(panic);形态对齐 balance Service。
-	stopOnce sync.Once
-	done     chan struct{}
+	stopOnce  sync.Once
+	startOnce sync.Once
+	done      chan struct{}
 
 	mu       sync.Mutex
 	channels map[string]*channelState // 渠道名 → 聚合运行态(键空间:渠道名)
@@ -154,7 +155,7 @@ func positiveInt64(v, def int64) int64 {
 }
 
 // Start 启动探针循环(启动即首轮,不等首个间隔)。
-func (m *Manager) Start() { go m.loop() }
+func (m *Manager) Start() { m.startOnce.Do(func() { go m.loop() }) }
 
 // Close 优雅停止;幂等,可安全双调(等待循环退出与超时兜底语义同 balance Service)。
 func (m *Manager) Close() {
@@ -162,6 +163,7 @@ func (m *Manager) Close() {
 		close(m.stop)
 		m.cancel()
 	})
+	m.startOnce.Do(func() { close(m.done) })
 	select {
 	case <-m.done:
 	case <-time.After(m.opts.Timeout + 2*time.Second):

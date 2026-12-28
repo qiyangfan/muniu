@@ -40,6 +40,11 @@ jobs:
           cargo build --release --target wasm32-unknown-unknown
           cp target/wasm32-unknown-unknown/release/pii_masker.wasm pii-masker/pii_masker.wasm
           cp target/wasm32-unknown-unknown/release/json_redactor.wasm json-redactor/json_redactor.wasm
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7
+        with:
+          go-version-file: go.mod
+      - name: Go host tests with real WASM plugins
+        run: go test ./internal/plugin -run TestRealArtifact -count=1
       - name: Rust tests (host)
         working-directory: plugins
         run: cargo test

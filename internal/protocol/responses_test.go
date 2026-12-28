@@ -174,6 +174,17 @@ func TestTranslateResponsesRequest_参数透传与stream(t *testing.T) {
 	}
 }
 
+func TestTranslateResponsesRequest_工具参数保留大整数(t *testing.T) {
+	body := respReq(t, `"tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":{"n":{"const":9007199254740993}}}}]`)
+	req, err := translateResponses(t, body)
+	if err != nil {
+		t.Fatalf("翻译失败: %v", err)
+	}
+	if !strings.Contains(string(req.Raw), `"const":9007199254740993`) {
+		t.Fatalf("工具 schema 大整数被改写: %s", req.Raw)
+	}
+}
+
 // TestTranslateResponsesRequest_maxTokens防御 max_output_tokens=0/负值不进 canonical,
 // 与 anthropic/gemini 入站的 >0 防御同缝(共享 builder 后单点生效);否则 0 会直传上游。
 // 突变自检:移除 writeMaxTokens 的 >0 守卫,本用例显红。

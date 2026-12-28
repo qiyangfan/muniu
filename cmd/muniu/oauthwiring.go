@@ -105,7 +105,14 @@ func startOAuthRefresher(
 	ref := oauth.NewRefresher(oauthCfg, oauthStoreAdapter{db: db}, flow, logger,
 		oauth.RefreshTuning{}, syncAccountPools(db, px, logger))
 	runCtx, cancel := context.WithCancel(ctx)
-	go ref.Run(runCtx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ref.Run(runCtx)
+	}()
 	logger.Info("oauth 刷新器已启动", "token_url", cfg.OAuth.TokenURL)
-	return flow, cancel
+	return flow, func() {
+		cancel()
+		<-done
+	}
 }

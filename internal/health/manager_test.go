@@ -302,3 +302,24 @@ func TestClose_双调幂等(t *testing.T) {
 		t.Fatal("二次 Close 未在预算内返回")
 	}
 }
+
+func TestManager_Start幂等(t *testing.T) {
+	m := NewManager(context.Background(), Options{Interval: time.Hour})
+	m.Start()
+	m.Start()
+	m.Close()
+}
+
+func TestManager_启动前关闭立即返回(t *testing.T) {
+	m := NewManager(context.Background(), Options{Timeout: time.Millisecond})
+	done := make(chan struct{})
+	go func() {
+		m.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("未启动的管理器关闭时不应等待超时")
+	}
+}

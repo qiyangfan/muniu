@@ -319,6 +319,27 @@ func TestClose_优雅停止(t *testing.T) {
 	}
 }
 
+func TestService_Start幂等(t *testing.T) {
+	svc := NewService(context.Background(), Options{Interval: time.Hour})
+	svc.Start()
+	svc.Start()
+	svc.Close()
+}
+
+func TestService_启动前关闭立即返回(t *testing.T) {
+	svc := NewService(context.Background(), Options{PollTimeout: time.Nanosecond})
+	done := make(chan struct{})
+	go func() {
+		svc.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("未启动的余额服务关闭时不应等待超时")
+	}
+}
+
 func TestRecordManual_校验路径(t *testing.T) {
 	env := newTestEnv(t, 0, "", nil)
 	env.addBinding("ch", ChannelBinding{Kind: SourceManual, Currency: "CNY"})

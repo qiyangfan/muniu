@@ -69,6 +69,20 @@ type Projection = {
   revocations_version?: number;
   topology?: { providers?: number; routes?: number };
 };
+type LoadPanel = "status" | "shared" | "commands" | "logs";
+
+function applyLoadResult<T>(
+  result: PromiseSettledResult<T>,
+  set: (value: T) => void,
+  errors: Partial<Record<LoadPanel, string>>,
+  panel: LoadPanel,
+) {
+  if ("reason" in result) {
+    errors[panel] = errorMessage(result.reason);
+    return;
+  }
+  set(result.value);
+}
 
 export default function Runtime() {
   const [status, setStatus] = useState<RuntimeStatus | null>(null);
@@ -76,7 +90,8 @@ export default function Runtime() {
   const [commands, setCommands] = useState<RuntimeCommandList | null>(null);
   const [logs, setLogs] = useState<RuntimeLogs | null>(null);
   const [loaded, setLoaded] = useState(false);
-  const [err, setErr] = useState("");
+  const [loadErrors, setLoadErrors] = useState<Partial<Record<LoadPanel, string>>>({});
+  const [actionErr, setActionErr] = useState("");
   const [action, setAction] = useState<"cache_purge" | "topology_reload">("cache_purge");
   const [range, setRange] = useState<"all" | "tenant">("all");
   const [tenant, setTenant] = useState("");
@@ -88,34 +103,28 @@ export default function Runtime() {
   const seq = useRef(0);
   const load = useCallback(() => {
     const current = ++seq.current;
-    return Promise.all([
+    return Promise.allSettled([
       api.runtimeStatus(),
       api.runtimeSharedControl(),
       api.runtimeCommands(),
       api.runtimeLogs(50),
-    ])
-      .then(([s, sc, cmds, lg]) => {
-        if (current !== seq.current) return;
-        setStatus(s);
-        setShared(sc);
-        setCommands(cmds);
-        setLogs(lg);
-        setErr("");
-      })
-      .catch((e) => {
-        if (current !== seq.current) return;
-        setErr(errorMessage(e));
-      })
-      .finally(() => {
-        if (current !== seq.current) return;
-        setLoaded(true);
-      });
+    ]).then(([statusResult, sharedResult, commandsResult, logsResult]) => {
+      if (current !== seq.current) return;
+      const errors: typeof loadErrors = {};
+      applyLoadResult(statusResult, setStatus, errors, "status");
+      applyLoadResult(sharedResult, setShared, errors, "shared");
+      applyLoadResult(commandsResult, setCommands, errors, "commands");
+      applyLoadResult(logsResult, setLogs, errors, "logs");
+      setLoadErrors(errors);
+      setLoaded(true);
+    });
   }, []);
   useEffect(() => {
     void load();
   }, [load]);
 
   const execute = async () => {
+    setActionErr("");
     setBusy(true);
     try {
       const params =
@@ -126,17 +135,15 @@ export default function Runtime() {
           : {};
       await api.runtimeExecuteCommand({ action, params, reason });
       setConfirming(false);
-      setErr("");
       await load();
     } catch (e) {
-      setErr(errorMessage(e));
+      setActionErr(errorMessage(e));
     } finally {
       setBusy(false);
     }
   };
 
   if (!loaded) return <Skeleton className="h-64 w-full" />;
-  if (err && !status) return <ErrorAlert text={err} />;
 
   const projection = (shared?.shared ?? {}) as Projection;
   const snapshot = status?.snapshot;
@@ -165,7 +172,8 @@ export default function Runtime() {
 
   return (
     <div className="space-y-4">
-      {err && <ErrorAlert text={err} />}
+      {actionErr && <ErrorAlert text={`操作失败:${actionErr}`} />}
+      {loadErrors.status && <ErrorAlert text={loadErrors.status} />}
       {status?.managed && (
         <NoticeBanner>
           managed
@@ -208,7 +216,9 @@ export default function Runtime() {
           <CardDescription>计数概览，不含配置明细与凭据</CardDescription>
         </CardHeader>
         <CardContent>
-          {!projection.available ? (
+          {loadErrors.shared ? (
+            <ErrorAlert text={loadErrors.shared} />
+          ) : !projection.available ? (
             <EmptyState>尚无可用快照</EmptyState>
           ) : (
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -238,7 +248,7 @@ export default function Runtime() {
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="cache_purge">清空语义缓存</SelectItem>
-                  {!status?.managed && (
+                  {status && !status.managed && (
                     <SelectItem value="topology_reload">重载配置拓扑（仅 standalone）</SelectItem>
                   )}
                 </SelectContent>
@@ -291,12 +301,15 @@ export default function Runtime() {
           <CardDescription>锦官跨服务命令与本地命令的最近 50 条</CardDescription>
         </CardHeader>
         <CardContent>
-          <DataList
-            columns={cols}
-            rows={commands?.commands ?? []}
-            rowKey={(c) => c.id}
-            empty={<EmptyState>暂无命令记录</EmptyState>}
-          />
+          <div className="space-y-3">
+            {loadErrors.commands && <ErrorAlert text={loadErrors.commands} />}
+            <DataList
+              columns={cols}
+              rows={commands?.commands ?? []}
+              rowKey={(c) => c.id}
+              empty={<EmptyState>暂无命令记录</EmptyState>}
+            />
+          </div>
         </CardContent>
       </Card>
 
@@ -306,26 +319,29 @@ export default function Runtime() {
           <CardDescription>进程内环形缓冲，敏感键已脱敏</CardDescription>
         </CardHeader>
         <CardContent>
-          {(logs?.entries ?? []).length === 0 ? (
-            <EmptyState>暂无日志</EmptyState>
-          ) : (
-            <ul className="max-h-80 space-y-1 overflow-auto font-mono text-xs">
-              {(logs?.entries ?? []).map((e, i) => (
-                <li key={`${e.time}-${i}`} className="flex gap-2">
-                  <span className="shrink-0 text-muted-foreground">
-                    {formatDateTime(e.time ?? "")}
-                  </span>
-                  <span className="shrink-0 uppercase text-muted-foreground">{e.level}</span>
-                  <span className="min-w-0 break-all">
-                    {e.message}
-                    {attrsLine(e.attrs) && (
-                      <span className="block text-muted-foreground">{attrsLine(e.attrs)}</span>
-                    )}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
+          <div className="space-y-3">
+            {loadErrors.logs && <ErrorAlert text={loadErrors.logs} />}
+            {(logs?.entries ?? []).length === 0 ? (
+              <EmptyState>暂无日志</EmptyState>
+            ) : (
+              <ul className="max-h-80 space-y-1 overflow-auto font-mono text-xs">
+                {(logs?.entries ?? []).map((e, i) => (
+                  <li key={`${e.time}-${i}`} className="flex gap-2">
+                    <span className="shrink-0 text-muted-foreground">
+                      {formatDateTime(e.time ?? "")}
+                    </span>
+                    <span className="shrink-0 uppercase text-muted-foreground">{e.level}</span>
+                    <span className="min-w-0 break-all">
+                      {e.message}
+                      {attrsLine(e.attrs) && (
+                        <span className="block text-muted-foreground">{attrsLine(e.attrs)}</span>
+                      )}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         </CardContent>
       </Card>
 

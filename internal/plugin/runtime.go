@@ -308,25 +308,48 @@ func (p *Plugin) call(parent context.Context, inst *instance, body []byte) (Verd
 		k, d := classifyCallError(ctx, err)
 		return v, k, d
 	}
-	verdict := signed32(uint64(hookRet))                           //nolint:gosec // wasm i32 返回值的位型回绕。
-	if ferr := freeOff(ctx, inst, off, freeTimeout); ferr != nil { // 入参 buffer 用毕即还。
-		// free 被 wazero 中断即模块已关闭，实例不可复用，按 containment 处置。
-		k, d := classifyCallError(ctx, ferr)
-		return v, k, d
-	}
+	verdict := signed32(uint64(hookRet)) //nolint:gosec // wasm i32 返回值的位型回绕。
+	return p.finishHook(ctx, inst, off, verdict, freeTimeout, v)
+}
+
+func (p *Plugin) finishHook(ctx context.Context, inst *instance, off int64, verdict int32,
+	freeTimeout time.Duration, v Verdict,
+) (Verdict, ContainKind, string) {
 	if verdict == VerdictPass {
+		if k, d := p.freeInput(ctx, inst, off, freeTimeout); k != "" {
+			return v, k, d
+		}
 		v.Kind = VerdictKindPass
 		return v, "", ""
 	}
 	if verdict != VerdictModified && verdict != VerdictReject {
+		if k, d := p.freeInput(ctx, inst, off, freeTimeout); k != "" {
+			return v, k, d
+		}
 		return v, ContainBadResult, fmt.Sprintf("verdict 非法: %d", verdict)
 	}
 	out, kind, detail := p.readResult(ctx, inst, off, freeTimeout)
 	if kind != "" {
+		if k, d := p.freeInput(ctx, inst, off, freeTimeout); k != "" {
+			return v, k, d
+		}
 		return v, kind, detail
+	}
+	if k, d := p.freeInput(ctx, inst, off, freeTimeout); k != "" {
+		return v, k, d
 	}
 	setVerdictBody(&v, verdict, out)
 	return v, "", ""
+}
+
+func (p *Plugin) freeInput(
+	ctx context.Context, inst *instance, off int64, timeout time.Duration,
+) (ContainKind, string) {
+	if err := freeOff(ctx, inst, off, timeout); err != nil {
+		// free 被 wazero 中断即模块已关闭，实例不可复用，按 containment 处置。
+		return classifyCallError(ctx, err)
+	}
+	return "", ""
 }
 
 // writeInput malloc 入参 buffer 并写入请求体，返回 offset；失败返回 containment 分类。

@@ -237,19 +237,26 @@ func quotaPoolForCurrentSource(px *proxy.Proxy, provider, sourceKind, revision s
 // 声明并刷新归因消耗与余额投影;控制面热替换策略动态生效。无声明策略时每轮只读内存
 // 快照,零 SQL/上游请求。
 func newStrategyProjectionLoop(ctx context.Context, db *sql.DB, settlement string,
-	logger *slog.Logger, proxyRef func() *proxy.Proxy) {
+	logger *slog.Logger, proxyRef func() *proxy.Proxy) func() {
+	loopCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		t := time.NewTicker(projectionRefreshInterval)
 		defer t.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-loopCtx.Done():
 				return
 			case <-t.C:
-				refreshStrategyProxies(ctx, db, settlement, logger, proxyRef)
+				refreshStrategyProxies(loopCtx, db, settlement, logger, proxyRef)
 			}
 		}
 	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 // refreshStrategyProxies 单轮投影刷新:池引用时刻解析;store 为真相源,池侧只投影。
@@ -373,13 +380,13 @@ func quotaHeaderObserver(holder *atomic.Pointer[proxy.Proxy],
 // 后、健康探针启动前发布引用并启动额度循环,确保首轮 Sources 读取有效 topology。
 func newQuotaRuntime(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logger) (
 	func(provider, sourceKind, revision, keyID string, header http.Header),
-	func(*proxy.Proxy), error,
+	func(*proxy.Proxy), func(), error,
 ) {
 	var proxyHolder atomic.Pointer[proxy.Proxy]
 	var serviceHolder atomic.Pointer[quota.Service]
 	svc, err := newQuotaService(cfg, db, logger, func() *proxy.Proxy { return proxyHolder.Load() })
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	// Store(nil) 合法:被动捕获侧 Load 后自判 nil,ObservePassive 亦 nil 接收器安全,
 	// 无需在此预判(原恒真判 nil 已删)。
@@ -391,5 +398,9 @@ func newQuotaRuntime(ctx context.Context, cfg *config.Config, db *sql.DB, logger
 			svc.Start(ctx)
 		}
 	}
-	return headerObserver, ready, nil
+	var closeService func()
+	if svc != nil {
+		closeService = svc.Close
+	}
+	return headerObserver, ready, closeService, nil
 }

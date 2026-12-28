@@ -9,14 +9,22 @@
 //! 不存在、不匹配或越界的路径会跳过；非法规则会使插件初始化失败。
 
 use muniu_plugin_sdk as sdk;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 #[derive(Deserialize)]
 struct RuleDef {
     pointer: String,
     op: String,
+    #[serde(default, deserialize_with = "deserialize_rule_value")]
     value: Option<Value>,
+}
+
+fn deserialize_rule_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 /// 初始化时编译的规则集。
@@ -292,6 +300,21 @@ mod tests {
             op: "replace".into(),
             value: Some(json!("[R]")),
         }));
+    }
+
+    #[test]
+    fn compile_replace允许显式null且拒绝缺失value() {
+        let missing: Vec<RuleDef> = serde_json::from_str(r#"[{"pointer":"/a","op":"replace"}]"#)
+            .expect("缺少 value 仍是合法 JSON");
+        assert!(compile_rules(missing).is_err(), "缺少 value 必须拒绝");
+
+        let explicit_null: Vec<RuleDef> =
+            serde_json::from_str(r#"[{"pointer":"/a","op":"replace","value":null}]"#)
+                .expect("null 是合法 JSON");
+        let rules = compile_rules(explicit_null).expect("显式 null 是替换值");
+        let (out, modified) = apply(json!({"a":"before"}), &rules.0[0]);
+        assert!(modified);
+        assert_eq!(out["a"], Value::Null);
     }
 
     #[test]

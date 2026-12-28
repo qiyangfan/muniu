@@ -83,6 +83,26 @@ it("展示 managed 只读提示与共享控制投影", async () => {
   expect(await screen.findByText(/error_detail=connection refused/)).toBeTruthy();
 });
 
+it("日志请求失败时保留运行状态与其他诊断区", async () => {
+  vi.mocked(api.runtimeLogs).mockRejectedValue(new Error("日志服务不可用"));
+  render(<Runtime />);
+
+  expect(await screen.findByText("日志服务不可用")).toBeTruthy();
+  expect(screen.getByText(/managed 模式：租户\/价目\/拓扑/)).toBeTruthy();
+  expect(screen.getByText("共享控制只读投影")).toBeTruthy();
+  expect(screen.getByText("命令台账")).toBeTruthy();
+});
+
+it("运行状态请求失败时仍展示其他诊断区", async () => {
+  vi.mocked(api.runtimeStatus).mockRejectedValue(new Error("运行状态不可用"));
+  render(<Runtime />);
+
+  expect(await screen.findByText("运行状态不可用")).toBeTruthy();
+  expect(screen.getByText("共享控制只读投影")).toBeTruthy();
+  expect(screen.getByText("命令台账")).toBeTruthy();
+  expect(screen.getByText("最近日志")).toBeTruthy();
+});
+
 it("managed 无有效快照时提示数据面 fail-closed", async () => {
   vi.mocked(api.runtimeStatus).mockResolvedValue({
     ...status,

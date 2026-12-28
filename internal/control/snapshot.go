@@ -166,9 +166,6 @@ func (c *SnapshotConsumer) fetchOnce(ctx context.Context) {
 		return
 	}
 	sig := hdr.Get(SignatureHeader)
-	if sig == "" {
-		sig = hdr.Get(LegacySignatureHeader)
-	}
 	keyID := hdr.Get(KeyIDHeader)
 	env, err := c.verifyAndParse(ctx, raw, sig, keyID)
 	if err != nil {
@@ -182,7 +179,7 @@ func (c *SnapshotConsumer) fetchOnce(ctx context.Context) {
 		return
 	}
 	newETag := hdr.Get("ETag")
-	if err := c.Applier.ApplySnapshot(ctx, inputOf(env, raw, hdr.Get(SignatureHeader), newETag)); err != nil {
+	if err := c.Applier.ApplySnapshot(ctx, inputOf(env, raw, sig, newETag)); err != nil {
 		c.recordError("应用失败: " + err.Error())
 		c.Logger.Warn("控制快照应用失败,保持旧目录", "error_detail", err.Error())
 		return

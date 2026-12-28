@@ -118,6 +118,17 @@ func TestTranslateGeminiRequest_拒绝清单(t *testing.T) {
 	}
 }
 
+func TestTranslateGeminiRequest_工具参数保留大整数(t *testing.T) {
+	body := `{"contents":[{"role":"user","parts":[{"text":"x"}]}],"tools":[{"functionDeclarations":[{"name":"f","parameters":{"type":"object","properties":{"n":{"const":9007199254740993}}}}]}]}`
+	req, err := TranslateGeminiRequest("m", []byte(body), false)
+	if err != nil {
+		t.Fatalf("翻译失败: %v", err)
+	}
+	if !strings.Contains(string(req.Raw), `"const":9007199254740993`) {
+		t.Fatalf("工具 schema 大整数被改写: %s", req.Raw)
+	}
+}
+
 // TestTranslateGeminiRequest_thought部件丢弃 请求侧 thought 部件按映射表契约丢弃
 // (签名回传语义不成立),不并正文避免多计 token 与污染多轮上下文。
 // 突变自检:移除 geminiPartsToChat 的 !p.Thought 守卫,本用例显红。

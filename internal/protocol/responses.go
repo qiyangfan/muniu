@@ -62,10 +62,10 @@ func (it *respItem) contentParts() ([]respPart, error) {
 
 // respTool 是 Responses API 的 function 工具定义。
 type respTool struct {
-	Type        string `json:"type"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Parameters  any    `json:"parameters"`
+	Type        string          `json:"type"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Parameters  json.RawMessage `json:"parameters"`
 }
 
 type responsesRequest struct {

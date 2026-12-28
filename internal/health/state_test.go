@@ -64,6 +64,26 @@ func TestApplyProbe_同层恢复守卫(t *testing.T) {
 	}
 }
 
+func TestApplyProbe_跨层信号不改变连续恢复计数(t *testing.T) {
+	st := enterDegraded(healthy(), ReasonControlPlane, at, 5*time.Minute)
+	st, _ = applyProbe(st, ProbeOK, "", ReasonInference, at.Add(time.Minute), 2, 5*time.Minute)
+	if st.OKStreak != 0 {
+		t.Fatalf("跨层成功不得增加恢复计数: %+v", st)
+	}
+	st, _ = applyProbe(st, ProbeOK, "", ReasonControlPlane, at.Add(2*time.Minute), 2, 5*time.Minute)
+	if st.OKStreak != 1 || st.Phase != PhaseDegraded {
+		t.Fatalf("首个同层成功应开始连续计数: %+v", st)
+	}
+	st, _ = applyProbe(st, ProbeFail, "http_status_503", ReasonInference, at.Add(3*time.Minute), 2, 5*time.Minute)
+	if st.OKStreak != 1 {
+		t.Fatalf("跨层失败不得清除同层恢复计数: %+v", st)
+	}
+	st, ev := applyProbe(st, ProbeOK, "", ReasonControlPlane, at.Add(4*time.Minute), 2, 5*time.Minute)
+	if ev == nil || st.Phase != PhaseHealthy {
+		t.Fatalf("达到同层连续成功阈值应恢复: %+v ev=%v", st, ev)
+	}
+}
+
 func TestApplyTick_open到期转半开(t *testing.T) {
 	st := enterDegraded(healthy(), ReasonControlPlane, at, 5*time.Minute)
 	st2 := applyTick(st, at.Add(4*time.Minute))

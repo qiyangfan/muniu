@@ -1,6 +1,6 @@
 // 覆盖:空态指引、凭据披露(录入对话框内,无常驻横幅)、状态徽章映射、删除确认链路、
 // 行级授权按钮的 flow_configured 门控、双形态渲染锁定。
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 
 import OAuthAccounts from "./OAuthAccounts";
@@ -15,8 +15,16 @@ vi.mock("../lib/api", () => ({
   },
 }));
 
-// window.open 在 jsdom 无实现,授权按钮路径 mock 掉避免噪声。
-vi.spyOn(window, "open").mockImplementation(() => null);
+// jsdom 无真实弹窗;保留可控引用以验证先开窗、后导航的顺序。
+const closePopup = vi.fn();
+const replacePopupLocation = vi.fn();
+const popup = {
+  close: closePopup,
+  location: { replace: replacePopupLocation },
+  opener: null,
+} as unknown as Window;
+const openPopup = vi.spyOn(window, "open").mockImplementation(() => popup);
+beforeEach(() => vi.clearAllMocks());
 
 const account = (over: Partial<OAuthAccountView>): OAuthAccountView => ({
   id: "acc-1",
@@ -94,6 +102,40 @@ describe("订阅账号页", () => {
     await vi.waitFor(() => expect(screen.getAllByLabelText("重新授权 acc-9").length).toBe(2));
     fireEvent.click(screen.getAllByLabelText("重新授权 acc-9")[0]);
     await vi.waitFor(() => expect(vi.mocked(api.oauthAuthorize)).toHaveBeenCalledWith("acc-9"));
+    await vi.waitFor(() =>
+      expect(replacePopupLocation).toHaveBeenCalledWith("https://sso.example/authorize?x=1"),
+    );
+  });
+
+  it("先同步打开授权窗口,接口返回后再导航", async () => {
+    let resolveAuthorize!: (value: { authorize_url: string }) => void;
+    vi.mocked(api.oauthAuthorize).mockReturnValue(
+      new Promise((resolve) => {
+        resolveAuthorize = resolve;
+      }),
+    );
+    renderPage({ accounts: [], meta: { flow_configured: true } });
+    await screen.findByText(/暂无订阅账号/);
+
+    fireEvent.click(screen.getByText("发起授权"));
+    expect(openPopup).toHaveBeenCalledWith();
+    expect(vi.mocked(api.oauthAuthorize)).toHaveBeenCalledWith("");
+    expect(replacePopupLocation).not.toHaveBeenCalled();
+
+    resolveAuthorize({ authorize_url: "https://sso.example/authorize?x=1" });
+    await vi.waitFor(() =>
+      expect(replacePopupLocation).toHaveBeenCalledWith("https://sso.example/authorize?x=1"),
+    );
+  });
+
+  it("授权请求失败时关闭预先打开的窗口", async () => {
+    vi.mocked(api.oauthAuthorize).mockRejectedValue(new Error("授权服务不可用"));
+    renderPage({ accounts: [], meta: { flow_configured: true } });
+    await screen.findByText(/暂无订阅账号/);
+
+    fireEvent.click(screen.getByText("发起授权"));
+    expect(await screen.findByText("操作失败:授权服务不可用")).toBeTruthy();
+    expect(closePopup).toHaveBeenCalled();
   });
 
   it("删除走确认弹窗,确认后调用删除接口", async () => {

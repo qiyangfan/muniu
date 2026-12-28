@@ -184,7 +184,7 @@ macro_rules! plugin {
                 let Some(state) = __STATE.get() else {
                     return 0; // 未初始化(不应发生):放行,宿主已在钩子前完成 JSON 校验
                 };
-                match __muniu_hook_fn($crate::__abi::input(offset, len), state) {
+                match __muniu_hook_fn(unsafe { $crate::__abi::input(offset, len) }, state) {
                     $crate::Verdict::Pass => 0,
                     $crate::Verdict::Rewrite(body) => $crate::__abi::stage(&body, 1),
                     $crate::Verdict::Reject(reason) => {

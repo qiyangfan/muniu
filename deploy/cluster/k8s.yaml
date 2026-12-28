@@ -14,6 +14,11 @@ spec:
     metadata:
       labels: {app: muniu}
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
       containers:
         - name: muniu
           image: ghcr.io/qiyangfan/muniu:v0.3.0   # 占位:替换为实际发布镜像或本地构建
@@ -30,14 +35,19 @@ spec:
             - name: MUNIU_SERVICE_READ_TOKEN
               valueFrom: {secretKeyRef: {name: muniu-upstream, key: service-read-token}}
           volumeMounts:
-            - {name: conf, mountPath: /muniu.yaml, subPath: muniu.yaml}
+            - {name: conf, mountPath: /app/muniu.yaml, subPath: muniu.yaml}
+            - {name: data, mountPath: /app/data}
             - {name: control-key, mountPath: /etc/muniu/control-signing.pem, subPath: control-signing.pem}
+          securityContext:
+            allowPrivilegeEscalation: false
           readinessProbe: {tcpSocket: {port: 8787}, periodSeconds: 5}
       volumes:
         - name: conf
           configMap: {name: muniu-conf}           # kubectl create configmap muniu-conf --from-file=muniu.cluster.yaml
         - name: control-key
           secret: {secretName: muniu-control-signing}   # kubectl create secret generic muniu-control-signing --from-file=control-signing.pem
+        - name: data
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service

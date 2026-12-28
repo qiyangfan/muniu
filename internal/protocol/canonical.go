@@ -112,7 +112,7 @@ func rawJSONString(raw json.RawMessage) (string, bool) {
 type toolDecl struct {
 	Name        string
 	Description string
-	Parameters  any // 已解码的 parameters 值;HasParams=false 时不写该键
+	Parameters  json.RawMessage // 原样保留协议 schema,避免大整数经 float64 舍入
 	HasParams   bool
 }
 

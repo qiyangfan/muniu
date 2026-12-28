@@ -66,11 +66,23 @@ export default function OAuthAccounts() {
   const authorize = async (accountId: string) => {
     setActionErr("");
     setNotice("");
+    const popup = window.open();
+    if (!popup) {
+      setActionErr("弹窗被拦");
+      return;
+    }
+    popup.opener = null;
     try {
       const r = await api.oauthAuthorize(accountId);
-      window.open(r.authorize_url, "_blank", "noopener");
+      if (!r.authorize_url) {
+        popup.close();
+        setActionErr("授权地址缺失");
+        return;
+      }
+      popup.location.replace(r.authorize_url);
       setNotice("已打开授权页;完成授权后刷新本页可见最新账号状态");
     } catch (e) {
+      popup.close();
       setActionErr(errorMessage(e));
     }
   };

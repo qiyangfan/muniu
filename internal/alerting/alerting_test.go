@@ -34,6 +34,12 @@ func TestAlerting_去重窗口(t *testing.T) {
 	clk.t = clk.t.Add(2 * time.Minute) // 窗口过期
 	n.Emit("keypool_exhausted:p1", "warning", "x")
 	waitFor(t, func() bool { return hits.Load() == 3 })
+	n.mu.Lock()
+	keys := len(n.lastSeen)
+	n.mu.Unlock()
+	if keys != 1 {
+		t.Fatalf("过期事件键应清理,仅保留本次事件: %d", keys)
+	}
 }
 
 func TestAlerting_退避重试后放弃(t *testing.T) {

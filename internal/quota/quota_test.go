@@ -694,3 +694,31 @@ func TestService_被动队列淘汰旧拓扑指纹(t *testing.T) {
 		t.Fatalf("旧 topology 被动事件不得落库: %v %+v", err, rows)
 	}
 }
+
+func TestService_Start幂等且Close后不重启(t *testing.T) {
+	var calls atomic.Int32
+	svc := NewService(Options{Sources: func() map[string]ChannelBinding {
+		calls.Add(1)
+		return nil
+	}})
+	svc.Start(context.Background())
+	svc.Start(context.Background())
+	svc.Close()
+	svc.Start(context.Background())
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("重复 Start 或 Close 后 Start 不得启动第二轮评估, calls=%d", got)
+	}
+}
+
+func TestService_CloseBeforeStartPreventsStart(t *testing.T) {
+	var calls atomic.Int32
+	svc := NewService(Options{Sources: func() map[string]ChannelBinding {
+		calls.Add(1)
+		return nil
+	}})
+	svc.Close()
+	svc.Start(context.Background())
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("Close 后 Start 不得启动评估, calls=%d", got)
+	}
+}

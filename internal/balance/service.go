@@ -64,14 +64,15 @@ type Options struct {
 // Service 余额评估循环:启动即评一轮 → 间隔评估 → 单渠道 refresh 信号合流;
 // 评估异步于数据面,单渠道 panic 隔离;Close 优雅停止(取消在途、状态已随评估落库)。
 type Service struct {
-	opts     Options
-	log      *slog.Logger
-	ctx      context.Context
-	cancel   context.CancelFunc
-	stop     chan struct{}
-	stopOnce sync.Once
-	done     chan struct{}
-	refresh  chan string
+	opts      Options
+	log       *slog.Logger
+	ctx       context.Context
+	cancel    context.CancelFunc
+	stop      chan struct{}
+	stopOnce  sync.Once
+	startOnce sync.Once
+	done      chan struct{}
+	refresh   chan string
 }
 
 // NewService 构造并兜底缺省;调用方随后 Start()。
@@ -124,7 +125,7 @@ func defaultPositive64(v, def int64) int64 {
 }
 
 // Start 启动评估循环(启动即评一轮,不等首个间隔)。
-func (s *Service) Start() { go s.loop() }
+func (s *Service) Start() { s.startOnce.Do(func() { go s.loop() }) }
 
 func (s *Service) loop() {
 	defer close(s.done)
@@ -149,6 +150,7 @@ func (s *Service) Close() {
 		close(s.stop)
 		s.cancel()
 	})
+	s.startOnce.Do(func() { close(s.done) })
 	select {
 	case <-s.done:
 	case <-time.After(s.opts.PollTimeout + 2*time.Second):

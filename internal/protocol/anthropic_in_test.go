@@ -109,6 +109,17 @@ func TestTranslateMessages_工具全链(t *testing.T) {
 	}
 }
 
+func TestTranslateMessages_工具参数保留大整数(t *testing.T) {
+	body := `{"model":"alias-a","max_tokens":32,"tools":[{"name":"f","input_schema":{"type":"object","properties":{"n":{"const":9007199254740993}}}}],"messages":[{"role":"user","content":"x"}]}`
+	req, err := translateMessages(body)
+	if err != nil {
+		t.Fatalf("翻译失败: %v", err)
+	}
+	if !strings.Contains(string(req.Raw), `"const":9007199254740993`) {
+		t.Fatalf("工具 schema 大整数被改写: %s", req.Raw)
+	}
+}
+
 // TestTranslateMessages_拒绝与丢弃清单 image 块/未知块显式拒绝；thinking 块丢弃；
 // tool_choice any→required。
 func TestTranslateMessages_拒绝与丢弃清单(t *testing.T) {

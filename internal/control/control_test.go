@@ -285,6 +285,27 @@ func TestSnapshot_验签应用版本单调与lastKnown(t *testing.T) {
 	}
 }
 
+func TestSnapshot_在线拉取拒绝旧签名头(t *testing.T) {
+	key, pub := newRSAKey(t)
+	raw := snapshotBody(t, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(LegacySignatureHeader, signBody(t, key, raw))
+		_, _ = w.Write(raw)
+	}))
+	t.Cleanup(srv.Close)
+
+	applier := &recordingApplier{}
+	client := NewClient(srv.URL, StaticToken("token-0123456789abcdef"), time.Second)
+	c := NewSnapshotConsumer(client, pub, applier, &memStore{}, ServiceID, time.Minute, testLogger())
+	c.fetchOnce(context.Background())
+	if applier.count() != 0 || c.Status().Ready {
+		t.Fatalf("在线响应不得用旧签名头验签或应用: applied=%d status=%+v", applier.count(), c.Status())
+	}
+	if c.Status().LastError == "" {
+		t.Fatal("拒绝旧签名头后应记录验签错误")
+	}
+}
+
 func rsaJWK(pub *rsa.PublicKey, kid string) map[string]any {
 	return map[string]any{
 		"kty": "RSA",

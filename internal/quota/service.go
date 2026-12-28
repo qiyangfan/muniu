@@ -51,6 +51,11 @@ type Service struct {
 	opts Options
 	log  *slog.Logger
 
+	lifecycleMu sync.Mutex
+	started     bool
+	closed      bool
+	cancel      context.CancelFunc
+
 	failMu     sync.Mutex
 	failCounts map[string]int64 // provider+member 的连续失败计数(成功仅清该成员)
 	passive    chan PassiveObservation
@@ -91,25 +96,47 @@ func NewService(opts Options) *Service {
 
 // Start 启动评估循环:启动即评一轮,此后按间隔;并行启动被动档案持久化消费者。
 func (s *Service) Start(ctx context.Context) {
+	s.lifecycleMu.Lock()
+	if s.started || s.closed {
+		s.lifecycleMu.Unlock()
+		return
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	s.cancel = cancel
+	s.started = true
 	s.wg.Add(2)
+	s.lifecycleMu.Unlock()
 	go func() {
 		defer s.wg.Done()
-		s.persistPassive(ctx)
+		s.persistPassive(runCtx)
 	}()
 	go func() {
 		defer s.wg.Done()
-		s.EvaluateAll(ctx)
+		s.EvaluateAll(runCtx)
 		t := time.NewTicker(s.opts.Interval)
 		defer t.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				return
 			case <-t.C:
-				s.EvaluateAll(ctx)
+				s.EvaluateAll(runCtx)
 			}
 		}
 	}()
+}
+
+// Close 停止评估和被动落库循环，并等待在途操作退出；可重复调用。
+func (s *Service) Close() {
+	s.lifecycleMu.Lock()
+	if !s.closed {
+		s.closed = true
+		if s.cancel != nil {
+			s.cancel()
+		}
+	}
+	s.lifecycleMu.Unlock()
+	s.wg.Wait()
 }
 
 // ObservePassive 非阻塞投递被动头捕获事实(响应热路径只做内存入队);队列满时留痕告警,

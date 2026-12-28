@@ -272,11 +272,18 @@ func FixturePlugin(kind PluginFixtureKind) []byte {
 	b.u8(0x0b)
 	emitFunc(code, b)
 
-	// free 为 pass/nop，FreeLoop 变体为死循环，loop br 0 加 unreachable 尾。
+	// free 默认 pass/nop；回显变体写坏释放区首字节以暴露释放后读取；FreeLoop 变体死循环。
 	b = &wasmBin{}
-	if kind == FixtureFreeLoop {
+	switch kind {
+	case FixtureFreeLoop:
 		b.raw(0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x00, 0x0b)
-	} else {
+	case FixtureModifyEcho:
+		b.u8(0x00)
+		b.raw(0x20, 0x00) // local.get 0 (offset)
+		b.i32const(0x58)  // 写入 'X'，让释放后读取稳定暴露错误
+		b.raw(0x3a, 0x00, 0x00)
+		b.u8(0x0b)
+	default:
 		b.raw(0x00, 0x0b)
 	}
 	emitFunc(code, b)

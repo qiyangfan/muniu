@@ -103,6 +103,18 @@ func TestHook_Modify(t *testing.T) {
 	}
 }
 
+func TestHook_ModifyEchoReadsInputBeforeFree(t *testing.T) {
+	p := compileFor(t, "hook-modify-echo", testkit.FixtureModifyEcho)
+	body := []byte(`{"model":"m1","messages":[]}`)
+	v := p.HookRequestBody(context.Background(), body)
+	if v.Kind != VerdictKindModified {
+		t.Fatalf("期望原地改写,得到 %v (%s)", v.Kind, v.Reason)
+	}
+	if string(v.Body) != string(body) {
+		t.Fatalf("free 前必须复制出原地结果: got=%q want=%q", v.Body, body)
+	}
+}
+
 func TestHook_Reject(t *testing.T) {
 	p := compileFor(t, "hook-reject", testkit.FixtureReject)
 	v := p.HookRequestBody(context.Background(), testkit.FixtureChatBody("m1"))

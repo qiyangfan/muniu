@@ -481,3 +481,26 @@ func TestCooldownSink_生命周期取消仍落库(t *testing.T) {
 		t.Fatalf("取消后仍应落库 1 行: rows=%v err=%v", rows, err)
 	}
 }
+
+func TestNewCleanupStopsLoopsInOrderAndOnlyOnce(t *testing.T) {
+	var stopped []string
+	resources := &assemblyCleanup{
+		stopProxyLoops: func() {
+			stopped = append(stopped, "proxy")
+		},
+		stopStrategyProjection: func() {
+			stopped = append(stopped, "strategy")
+		},
+		closeQuota: func() {
+			stopped = append(stopped, "quota")
+		},
+	}
+
+	cleanup := newCleanup(resources)
+	cleanup()
+	cleanup()
+
+	if got, want := strings.Join(stopped, ","), "proxy,strategy,quota"; got != want {
+		t.Fatalf("清理调用顺序或次数错误: got %q, want %q", got, want)
+	}
+}

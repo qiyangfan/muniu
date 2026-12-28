@@ -206,11 +206,7 @@ func geminiToolsToChat(tools []geminiTool) (string, error) {
 		for _, fd := range tl.FunctionDeclarations {
 			d := toolDecl{Name: fd.Name, Description: fd.Description}
 			if len(fd.Parameters) > 0 && string(fd.Parameters) != "null" {
-				var schema any
-				if json.Unmarshal(fd.Parameters, &schema) != nil {
-					return "", geminiInvalid()
-				}
-				d.Parameters, d.HasParams = schema, true
+				d.Parameters, d.HasParams = fd.Parameters, true
 			}
 			decls = append(decls, d)
 		}

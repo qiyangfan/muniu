@@ -205,9 +205,12 @@ pub fn malloc(len: i32) -> i32 {
 pub fn free(_offset: i32) {}
 
 /// 钩子入参视图（契约 §2）：宿主在本代际经 malloc 写入请求体后才调钩子，
-/// buffer 在钩子返回前有效。插件侧只读；返回切片不得逃逸出当前钩子调用
-/// （自由生命周期由调用方标注，编译器阻止其存入 `state` 等跨调用位置）。
-pub fn input<'a>(offset: i32, len: i32) -> &'a [u8] {
+/// buffer 在钩子返回前有效。插件侧只读。
+///
+/// # Safety
+/// 调用者必须保证 offset/len 指向当前有效的宿主请求缓冲区，并且返回切片不会逃逸
+/// 当前钩子调用。普通插件应通过 `plugin!` 宏接收该切片。
+pub unsafe fn input<'a>(offset: i32, len: i32) -> &'a [u8] {
     // SAFETY: offset/len 由宿主经本模块 malloc 分配并写入，钩子执行期内有效；
     // len 负值钳为 0（from_raw_parts 空切片合法）。
     unsafe { std::slice::from_raw_parts(offset as *const u8, len.max(0) as usize) }

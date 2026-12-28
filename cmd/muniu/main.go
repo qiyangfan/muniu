@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -134,10 +135,10 @@ func assemble(ctx context.Context, cfg *config.Config, cfgPath string, logger *s
 	http.Handler, []string, func(), error,
 ) {
 	outboundClients := newOutboundClientRegistry(cfg.Server.Timeouts.DialDuration())
-	closeOutboundClients := outboundClients.close
-	defer func() {
-		closeOutboundClients()
-	}()
+	resources := &assemblyCleanup{outboundClients: outboundClients}
+	cleanup := newCleanup(resources)
+	assemblyComplete := false
+	defer cleanupAssemblyOnFailure(&assemblyComplete, cleanup)
 	startedAt := time.Now()
 	ring := logging.NewRing(200)
 	logger = slog.New(logging.NewTeeHandler(logger.Handler(), ring))
@@ -150,6 +151,7 @@ func assemble(ctx context.Context, cfg *config.Config, cfgPath string, logger *s
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	resources.db, resources.pipeline, resources.sharedBackend = deps.db, deps.pipeline, deps.sharedBackend
 	db, alerts, pipeline := deps.db, deps.alerts, deps.pipeline
 	tpm, tpmRecorder, sharedBackend, buildPool, pools := deps.tpm, deps.tpmRecorder,
 		deps.sharedBackend, deps.buildPool, deps.pools
@@ -169,6 +171,7 @@ func assemble(ctx context.Context, cfg *config.Config, cfgPath string, logger *s
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	resources.late = late
 	tenantSw := tenantSwitch(db)
 
 	// WASM 插件注册表：YAML 静态声明注册，运行态增改走管理面，重启回落本声明。
@@ -176,13 +179,15 @@ func assemble(ctx context.Context, cfg *config.Config, cfgPath string, logger *s
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	resources.plugins = pluginReg
 
 	// 上游健康观测与熔断:免费控制面探针(缺省开,渠道可退订,适配器能力闸)+ 付费推理探针
 	// (probe_model 声明制)+ 被动统计;降级渠道由 proxy 候选域收缩自动降级路由。
-	quotaHeaders, quotaProxyReady, err := newQuotaRuntime(ctx, cfg, db, logger)
+	quotaHeaders, quotaProxyReady, closeQuota, err := newQuotaRuntime(ctx, cfg, db, logger)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	resources.closeQuota = closeQuota
 	chatProxy, healthMgr, oauthFlow, oauthCancel := newProxyRuntime(ctx, proxyAssembly{
 		cfg: cfg, cfgPath: cfgPath, logger: logger, db: db, alerts: alerts, pipeline: pipeline,
 		registry: deps.registry, pools: pools, buildPool: buildPool,
@@ -190,19 +195,23 @@ func assemble(ctx context.Context, cfg *config.Config, cfgPath string, logger *s
 		cacheInst: cacheInst, tenantSw: tenantSw, pluginReg: pluginReg, tpmRecorder: tpmRecorder,
 		quotaHeaders: quotaHeaders, onProxyReady: quotaProxyReady, outboundClients: outboundClients,
 	})
+	resources.healthMgr, resources.stopProxyLoops = healthMgr, oauthCancel
 	// 余额观测评估循环:渠道级余额源声明驱动,声明变更属非热更域(需重启生效)。
 	balanceSvc, err := newBalanceService(ctx, cfg, db, alerts, logger,
 		func() *proxy.Proxy { return chatProxy }, settlement, outboundClients)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	resources.balanceSvc = balanceSvc
 
 	// 额度观测评估循环与策略投影刷新(ADR-0029):声明制,零声明零行为;
 	// 余额代理投影经构建期初载 + 本循环周期刷新。
-	newStrategyProjectionLoop(ctx, db, settlement, logger, func() *proxy.Proxy { return chatProxy })
+	resources.stopStrategyProjection = newStrategyProjectionLoop(ctx, db, settlement, logger,
+		func() *proxy.Proxy { return chatProxy })
 
 	quotas, quotaSource := managedQuotas(cfg)
 	verifier, entries := newVerifierAndRoutes(ctx, cfg, db, logger, chatProxy, tpm, sharedBackend, quotaSource)
+	resources.verifier = verifier
 
 	controlRuntime, err := newControlRuntime(ctx, controlWiring{
 		cfg: cfg, cfgPath: cfgPath, db: db, logger: logger,
@@ -214,9 +223,10 @@ func assemble(ctx context.Context, cfg *config.Config, cfgPath string, logger *s
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	resources.controlRuntime = controlRuntime
 
 	// 未配置管理 token、没有启用管理员账号且未声明联邦时关闭管理面。
-	adminHandler, adminToken, refreshPricing, err := adminSurface(ctx, adminWiring{
+	adminHandler, adminToken, _, err := adminSurface(ctx, adminWiring{
 		cfg: cfg, db: db, pools: pools, verifier: verifier, logger: logger,
 		balanceSvc: balanceSvc, healthMgr: healthMgr, px: chatProxy, pricingDir: pricingDir,
 		staticImages: staticImages, updateImages: updateImages, staticHuman: staticHuman,
@@ -230,11 +240,9 @@ func assemble(ctx context.Context, cfg *config.Config, cfgPath string, logger *s
 
 	serviceHandler := newServiceHandler(cfg, db, controlRuntime, pluginReg, chatProxy, startedAt, logger)
 
-	root, declared, cleanup := finishAssembly(ctx, cfg, logger, db, pipeline, chatProxy, entries,
-		adminHandler, adminToken, refreshPricing, cacheInst, late, embedKey,
-		pluginReg, balanceSvc, healthMgr, oauthCancel, verifier, controlRuntime, serviceHandler,
-		outboundClients)
-	closeOutboundClients = func() {}
+	root, declared := finishAssembly(ctx, cfg, logger, db, pipeline, chatProxy, entries,
+		adminHandler, adminToken, cacheInst, late, embedKey, controlRuntime, serviceHandler)
+	assemblyComplete = true
 	return root, declared, cleanup, nil
 }
 
@@ -355,14 +363,12 @@ func buildAdminDeps(w adminWiring) admin.Deps {
 	}
 }
 
-// finishAssembly 完成可观测挂载、控制面循环启动、嵌入绑定与退出清理。
+// finishAssembly 完成可观测挂载、控制面循环启动与嵌入绑定。
 func finishAssembly(ctx context.Context, cfg *config.Config, logger *slog.Logger,
-	db *sql.DB, pipeline *metering.Pipeline,
-	px *proxy.Proxy, entries []routeEntry, adminHandler http.Handler, adminToken string,
-	refreshPricing func() error, cacheInst *semantic.Cache, late *lateEmbedder, embedKey string,
-	pluginReg *plugin.Registry, balanceSvc *balance.Service, healthMgr *health.Manager,
-	oauthCancel func(), verifier *auth.Verifier, controlRuntime *control.Runtime,
-	serviceHandler http.Handler, outboundClients *outboundClientRegistry) (http.Handler, []string, func()) {
+	db *sql.DB, pipeline *metering.Pipeline, px *proxy.Proxy, entries []routeEntry,
+	adminHandler http.Handler, adminToken string,
+	cacheInst *semantic.Cache, late *lateEmbedder, embedKey string,
+	controlRuntime *control.Runtime, serviceHandler http.Handler) (http.Handler, []string) {
 	// 可观测：启用且管理 token 已配置时暴露 /metrics；token 门禁恒时比较防时序侧信道，
 	// Recover 防仪表函数 panic 裸断连接。无 token 不挂载。
 	metricsEnabled := newMetrics(ctx, cfg, adminToken, db, pipeline, px, logger)
@@ -375,8 +381,7 @@ func finishAssembly(ctx context.Context, cfg *config.Config, logger *slog.Logger
 	if cacheInst != nil {
 		bindEmbedder(late, root, embedKey)
 	}
-	return root, declared, newCleanup(late, pluginReg, balanceSvc, healthMgr, oauthCancel, verifier,
-		pipeline, controlRuntime, outboundClients)
+	return root, declared
 }
 
 // refreshPricingDirectory 重建价目表并原子替换运行目录。
@@ -483,32 +488,94 @@ func metricsHandler(adminToken string) http.Handler {
 	})
 }
 
-// newCleanup 退出前排干计量存量并停环；os.Exit 不执行 defer，故显式返回闭包。
-func newCleanup(late *lateEmbedder, plugins *plugin.Registry, balanceSvc *balance.Service,
-	healthMgr *health.Manager, oauthCancel func(), verifier *auth.Verifier, pipeline *metering.Pipeline,
-	controlRuntime *control.Runtime, outboundClients *outboundClientRegistry) func() {
+// assemblyCleanup 汇总装配中创建的资源，成功退出和中途失败共用同一清理顺序。
+type assemblyCleanup struct {
+	once                   sync.Once
+	late                   *lateEmbedder
+	plugins                *plugin.Registry
+	balanceSvc             *balance.Service
+	healthMgr              *health.Manager
+	stopProxyLoops         func()
+	stopStrategyProjection func()
+	closeQuota             func()
+	verifier               *auth.Verifier
+	controlRuntime         *control.Runtime
+	pipeline               *metering.Pipeline
+	sharedBackend          ratelimit.SharedBackend
+	db                     *sql.DB
+	outboundClients        *outboundClientRegistry
+}
+
+// newCleanup 返回幂等清理入口；os.Exit 不执行 defer，故由 main 显式调用。
+func newCleanup(resources *assemblyCleanup) func() {
 	return func() {
-		late.set(func(context.Context, string, string) ([]float32, error) {
+		resources.once.Do(resources.close)
+	}
+}
+
+func (r *assemblyCleanup) close() {
+	if r.late != nil {
+		r.late.set(func(context.Context, string, string) ([]float32, error) {
 			return nil, errors.New("已关闭")
 		})
-		if controlRuntime != nil {
-			controlRuntime.Close() // 停控制面循环，先于计量排干（不再产生上报）
-		}
-		if plugins != nil {
-			plugins.Close() // 等待在途插件调用完成后关停，与热替换同一语义
-		}
-		if balanceSvc != nil {
-			balanceSvc.Close() // 取消在途余额查询,状态已随评估落库
-		}
-		if healthMgr != nil {
-			healthMgr.Close() // 停探针循环,在途探针随 ctx 取消(与余额观测启用与否无关)
-		}
-		if oauthCancel != nil {
-			oauthCancel() // 停 oauth 刷新循环
-		}
-		verifier.Close()
-		_ = pipeline.Close() // 退出前排干计量存量
-		outboundClients.close()
+	}
+	r.closeControlRuntime()
+	r.stopRuntimeLoops()
+	r.closeServices()
+	r.closeStorage()
+}
+
+func (r *assemblyCleanup) closeControlRuntime() {
+	if r.controlRuntime != nil {
+		r.controlRuntime.Close()
+	}
+}
+
+func (r *assemblyCleanup) stopRuntimeLoops() {
+	if r.stopProxyLoops != nil {
+		r.stopProxyLoops()
+	}
+	if r.stopStrategyProjection != nil {
+		r.stopStrategyProjection()
+	}
+}
+
+func (r *assemblyCleanup) closeServices() {
+	if r.plugins != nil {
+		r.plugins.Close()
+	}
+	if r.balanceSvc != nil {
+		r.balanceSvc.Close()
+	}
+	if r.healthMgr != nil {
+		r.healthMgr.Close()
+	}
+	if r.closeQuota != nil {
+		r.closeQuota()
+	}
+	if r.verifier != nil {
+		r.verifier.Close()
+	}
+}
+
+func (r *assemblyCleanup) closeStorage() {
+	if r.pipeline != nil {
+		_ = r.pipeline.Close()
+	}
+	if r.sharedBackend != nil {
+		_ = r.sharedBackend.Close()
+	}
+	if r.db != nil {
+		_ = r.db.Close()
+	}
+	if r.outboundClients != nil {
+		r.outboundClients.close()
+	}
+}
+
+func cleanupAssemblyOnFailure(complete *bool, cleanup func()) {
+	if !*complete {
+		cleanup()
 	}
 }
 
@@ -569,9 +636,26 @@ func newRuntimeDeps(ctx context.Context, cfg *config.Config, logger *slog.Logger
 	if err != nil {
 		return runtimeDeps{}, fmt.Errorf("打开存储: %w", err)
 	}
+	var pipeline *metering.Pipeline
+	var shared ratelimit.SharedBackend
+	complete := false
+	defer func() {
+		if complete {
+			return
+		}
+		if pipeline != nil {
+			_ = pipeline.Close()
+		}
+		if shared != nil {
+			_ = shared.Close()
+		}
+		_ = db.Close()
+	}()
 	alerts := newAlerting(ctx, cfg, db, logger)
-	pipeline := newMeteringPipeline(ctx, cfg, db, alerts, logger, controlClient)
-	tpm, recorder, shared, err := ratelimit.For(cfg.RateLimit.Backend, cfg.RateLimit.RedisAddr, logger)
+	pipeline = newMeteringPipeline(ctx, cfg, db, alerts, logger, controlClient)
+	var tpm *ratelimit.TPM
+	var recorder ratelimit.TPMRecorder
+	tpm, recorder, shared, err = ratelimit.For(cfg.RateLimit.Backend, cfg.RateLimit.RedisAddr, logger)
 	if err != nil {
 		return runtimeDeps{}, err
 	}
@@ -583,6 +667,7 @@ func newRuntimeDeps(ctx context.Context, cfg *config.Config, logger *slog.Logger
 	if err != nil {
 		return runtimeDeps{}, err
 	}
+	complete = true
 	return runtimeDeps{
 		db: db, alerts: alerts, pipeline: pipeline,
 		tpm: tpm, tpmRecorder: recorder, sharedBackend: shared,
@@ -660,8 +745,15 @@ func newProxyRuntime(ctx context.Context, a proxyAssembly) (*proxy.Proxy, *healt
 	// oauth 刷新器同序启动(oauth 段未声明时零开销零 goroutine);flow 交管理面授权端点,
 	// cancel 挂 cleanup 随退出停环。
 	oauthFlow, oauthCancel := startOAuthRefresher(ctx, a.cfg, a.db, px, a.logger)
-	startSighupReload(a.cfgPath, a.cfg.ControlPlane.Managed(), a.logger, px, a.buildPool, a.outboundClients)
-	return px, healthMgr, oauthFlow, oauthCancel
+	stopSighup := startSighupReload(ctx, a.cfgPath, a.cfg.ControlPlane.Managed(), a.logger,
+		px, a.buildPool, a.outboundClients)
+	stopLoops := func() {
+		stopSighup()
+		if oauthCancel != nil {
+			oauthCancel()
+		}
+	}
+	return px, healthMgr, oauthFlow, stopLoops
 }
 
 // newAlerting 构造告警通知器：未配置 webhook_url 时为 nil，各接入点 Emit 零开销。
@@ -957,6 +1049,7 @@ func newPluginRegistry(ctx context.Context, cfg *config.Config, logger *slog.Log
 	reg := plugin.NewRegistry()
 	for _, pc := range cfg.Plugins {
 		if err := registerPlugin(ctx, reg, pc, logger); err != nil {
+			reg.Close()
 			return nil, err
 		}
 	}
@@ -989,14 +1082,25 @@ func registerPlugin(ctx context.Context, reg *plugin.Registry, pc config.PluginC
 // startSighupReload 监听 SIGHUP 重读配置。只有拓扑域热更；auth/metrics/刷盘参数/
 // 管理面/静态价目/告警/日志与超时变更需重启。managed 下拓扑归控制面快照，忽略 SIGHUP。
 func startSighupReload(
-	cfgPath string, managed bool, logger *slog.Logger, px *proxy.Proxy,
+	parent context.Context, cfgPath string, managed bool, logger *slog.Logger, px *proxy.Proxy,
 	build func(config.Provider) (*keypool.Pool, adapter.Adapter, error),
 	outboundClients *outboundClientRegistry,
-) {
+) func() {
 	sighup := make(chan os.Signal, 1)
 	signal.Notify(sighup, syscall.SIGHUP)
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
 	go func() {
-		for range sighup {
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case _, ok := <-sighup:
+				if !ok || ctx.Err() != nil {
+					return
+				}
+			}
 			if managed {
 				logger.Warn("managed 模式下拓扑由控制面快照管理,忽略 SIGHUP 拓扑重载")
 				continue
@@ -1006,6 +1110,11 @@ func startSighupReload(
 			}
 		}
 	}()
+	return func() {
+		signal.Stop(sighup)
+		cancel()
+		<-done
+	}
 }
 
 // reloadTopology 重读配置并替换拓扑；校验或替换失败保持旧态并返回错误。

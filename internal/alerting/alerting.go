@@ -111,6 +111,11 @@ func (n *Notifier) EmitContext(eventKey, severity, summary string, context map[s
 	}
 	now := n.now()
 	n.mu.Lock()
+	for key, last := range n.lastSeen {
+		if now.Sub(last) >= n.window {
+			delete(n.lastSeen, key)
+		}
+	}
 	if last, ok := n.lastSeen[eventKey]; ok && now.Sub(last) < n.window {
 		n.mu.Unlock()
 		return

@@ -140,11 +140,7 @@ func toolsToChat(tools []msgTool) (string, error) {
 	for _, tl := range tools {
 		d := toolDecl{Name: tl.Name, Description: tl.Description}
 		if len(tl.InputSchema) > 0 {
-			var schema any
-			if json.Unmarshal(tl.InputSchema, &schema) != nil {
-				return "", &MessagesUnsupportedError{Code: CodeInputInvalid}
-			}
-			d.Parameters, d.HasParams = schema, true
+			d.Parameters, d.HasParams = tl.InputSchema, true
 		}
 		decls = append(decls, d)
 	}
