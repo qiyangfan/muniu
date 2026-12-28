@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/solvela/muniu/internal/config"
+	"github.com/solvela/muniu/internal/keypool"
 	"github.com/solvela/muniu/internal/proxy"
 )
 
@@ -38,6 +39,44 @@ func TestNewQuotaService_无声明返回nil(t *testing.T) {
 			}
 			if svc != nil {
 				t.Fatal("无额度声明必须返回 nil(零 goroutine,不 Start)")
+			}
+		})
+	}
+}
+
+func TestQuotaBinding_所有来源按定义类别装配(t *testing.T) {
+	t.Setenv("MUNIU_TEST_VOLC_AK", "ak-test")
+	t.Setenv("MUNIU_TEST_VOLC_SK", "sk-test")
+	for _, tc := range []struct {
+		kind        string
+		wantBinding bool
+		account     bool
+		keyCount    int
+	}{
+		{kind: config.QuotaKindNone},
+		{kind: config.QuotaKindClaudeOAuth},
+		{kind: config.QuotaKindGLMPlan, wantBinding: true, keyCount: 1},
+		{kind: config.QuotaKindMiniMaxPlan, wantBinding: true, keyCount: 1},
+		{kind: config.QuotaKindMiMoPlan, wantBinding: true, keyCount: 1},
+		{kind: config.QuotaKindOpenCodeGo, wantBinding: true, keyCount: 1},
+		{kind: config.QuotaKindVolcArk, wantBinding: true, account: true},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			provider := config.Provider{Name: "test", Quota: &config.ProviderQuota{Kind: tc.kind}}
+			if tc.kind == config.QuotaKindVolcArk {
+				provider.Quota.AccessKeyEnv = "MUNIU_TEST_VOLC_AK"
+				provider.Quota.SecretKeyEnv = "MUNIU_TEST_VOLC_SK"
+			}
+			pool := keypool.NewPool([]keypool.KeyInput{{ID: "k1", Value: "secret"}})
+			binding, ok := quotaBinding(testLogger(), provider, pool, nil, "revision")
+			if ok != tc.wantBinding {
+				t.Fatalf("binding ok = %t, want %t", ok, tc.wantBinding)
+			}
+			if !ok {
+				return
+			}
+			if binding.AccountLevel != tc.account || len(binding.Keys) != tc.keyCount {
+				t.Fatalf("来源类别装配不符: account=%t keys=%d", binding.AccountLevel, len(binding.Keys))
 			}
 		})
 	}

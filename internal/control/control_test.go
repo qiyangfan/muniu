@@ -845,6 +845,73 @@ func TestClient_Post304不算投递成功(t *testing.T) {
 	}
 }
 
+// TestRuntime_Start只启动一组后台循环并保持关闭态 通过快照端点检查启动次数与关闭后的行为。
+func TestRuntime_Start只启动一组后台循环并保持关闭态(t *testing.T) {
+	var snapshotCalls atomic.Int32
+	calls := make(chan struct{}, 32)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/control/v1/snapshot" {
+			snapshotCalls.Add(1)
+			calls <- struct{}{}
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+
+	client := NewClient(srv.URL, StaticToken("token-0123456789abcdef"), time.Second)
+	rt, err := NewRuntime(RuntimeOptions{
+		ServiceID: "svc", Applier: &recordingApplier{}, Logger: testLogger(), Client: client,
+		SnapshotInterval: time.Hour, HeartbeatInterval: time.Hour, CommandInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		rt.Close()
+	}()
+
+	rt.Start(ctx)
+	select {
+	case <-calls:
+	case <-time.After(time.Second):
+		t.Fatal("首次 Start 应立即拉取快照")
+	}
+	var starters sync.WaitGroup
+	for range 16 {
+		starters.Add(1)
+		go func() {
+			defer starters.Done()
+			rt.Start(ctx)
+		}()
+	}
+	starters.Wait()
+	select {
+	case <-calls:
+		t.Fatal("重复 Start 不应启动第二组快照循环")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if got := snapshotCalls.Load(); got != 1 {
+		t.Fatalf("重复 Start 后快照请求数应为 1, got %d", got)
+	}
+
+	rt.Close()
+	closedCtx, cancelClosed := context.WithCancel(context.Background())
+	defer cancelClosed()
+	rt.Start(closedCtx)
+	select {
+	case <-calls:
+		t.Fatal("Close 后 Start 不应重新启动循环")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if got := snapshotCalls.Load(); got != 1 {
+		t.Fatalf("Close 后 Start 不应再拉取快照, got %d 次", got)
+	}
+}
+
 // TestRuntime_Close幂等且预算内退出 重复 Close 不 panic 不死等;启动后的循环在 cancel 后
 // 随预算正常退出(旧实现 wg.Wait() 无限等,循环卡死会拖死整个进程退出链)。
 func TestRuntime_Close幂等且预算内退出(t *testing.T) {

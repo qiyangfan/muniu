@@ -8,6 +8,7 @@ import (
 	"net/url"
 
 	"github.com/solvela/muniu/internal/adapter"
+	"github.com/solvela/muniu/internal/quotakind"
 )
 
 // AuthDeclarationViolations auth 声明值域/适配器兼容/渠道内同构/重复引用/oauth 段
@@ -102,15 +103,15 @@ func keyRefFormViolations(p Provider, k KeyRef) []string {
 	return out
 }
 
-// quota 源种类值域(单源判定,QuotaKindDecl 渲染;未声明 = none,零行为变化)。
+// quota 源种类值域由 quotakind 单源维护。
 const (
-	QuotaKindNone        = "none"
-	QuotaKindClaudeOAuth = "claude-oauth"
-	QuotaKindGLMPlan     = "glm-plan"
-	QuotaKindMiniMaxPlan = "minimax-plan"
-	QuotaKindMiMoPlan    = "mimo-plan"
-	QuotaKindOpenCodeGo  = "opencode-go"
-	QuotaKindVolcArk     = "volc-ark"
+	QuotaKindNone        = quotakind.KindNone
+	QuotaKindClaudeOAuth = quotakind.KindClaudeOAuth
+	QuotaKindGLMPlan     = quotakind.KindGLMPlan
+	QuotaKindMiniMaxPlan = quotakind.KindMiniMaxPlan
+	QuotaKindMiMoPlan    = quotakind.KindMiMoPlan
+	QuotaKindOpenCodeGo  = quotakind.KindOpenCodeGo
+	QuotaKindVolcArk     = quotakind.KindVolcArk
 )
 
 // key_strategy 号池调度策略值域(weighted 缺省,未声明零变化;ADR-0029 策略声明制)。
@@ -122,12 +123,6 @@ const (
 	KeyStrategySoonestReset = "soonest_reset"
 )
 
-var quotaKindSet = map[string]bool{
-	QuotaKindNone: true, QuotaKindClaudeOAuth: true, QuotaKindGLMPlan: true,
-	QuotaKindMiniMaxPlan: true, QuotaKindMiMoPlan: true, QuotaKindOpenCodeGo: true,
-	QuotaKindVolcArk: true,
-}
-
 var keyStrategySet = map[string]bool{
 	KeyStrategyWeighted: true, KeyStrategySequential: true, KeyStrategyLeastUsed: true,
 	KeyStrategyRemaining: true, KeyStrategySoonestReset: true,
@@ -135,8 +130,7 @@ var keyStrategySet = map[string]bool{
 
 // QuotaKindDecl quota 源值域文案(拒绝文案与 example 注释同源渲染)。
 func QuotaKindDecl() string {
-	return QuotaKindNone + "|" + QuotaKindClaudeOAuth + "|" + QuotaKindGLMPlan + "|" +
-		QuotaKindMiniMaxPlan + "|" + QuotaKindMiMoPlan + "|" + QuotaKindOpenCodeGo + "|" + QuotaKindVolcArk
+	return quotakind.Declaration()
 }
 
 // KeyStrategyDecl 调度策略值域文案(同源渲染)。
@@ -169,7 +163,7 @@ func quotaKindViolations(p Provider) []string {
 		return []string{fmt.Sprintf("provider(%s) quota.kind 缺失(允许 %s;不观测请整段删除)",
 			p.Name, QuotaKindDecl())}
 	}
-	if !quotaKindSet[q.Kind] {
+	if _, ok := quotakind.Lookup(q.Kind); !ok {
 		return []string{fmt.Sprintf("provider(%s) quota.kind 非法 %q(允许 %s)",
 			p.Name, q.Kind, QuotaKindDecl())}
 	}
@@ -182,20 +176,15 @@ func quotaKindViolations(p Provider) []string {
 // quotaPairingViolation 单渠道额度源与 auth/凭据形态配对;空串表示合法。
 func quotaPairingViolation(p Provider) string {
 	q := p.Quota
-	if q.Kind == QuotaKindClaudeOAuth && (p.Adapter != "anthropic" || p.Auth != adapter.AuthOAuth) {
+	def, _ := quotakind.Lookup(q.Kind)
+	if def.SubscriptionCooldown && (p.Adapter != "anthropic" || p.Auth != adapter.AuthOAuth) {
 		return fmt.Sprintf("provider(%s) quota.kind=claude-oauth 须声明在 auth: oauth 的 anthropic 渠道", p.Name)
 	}
-	if isBearerPlanKind(q.Kind) && p.Auth == adapter.AuthOAuth {
+	if def.Mode == quotakind.ModePerKey && p.Auth == adapter.AuthOAuth {
 		return fmt.Sprintf("provider(%s) quota.kind=%s 为逐 key bearer 源,oauth 渠道不可声明", p.Name, q.Kind)
 	}
-	if q.Kind == QuotaKindVolcArk && (q.AccessKeyEnv == "" || q.SecretKeyEnv == "") {
-		return fmt.Sprintf("provider(%s) quota.kind=volc-ark 为账户级 Access-Key 源,须声明 access_key_env/secret_key_env", p.Name)
+	if def.Mode == quotakind.ModeAccount && (q.AccessKeyEnv == "" || q.SecretKeyEnv == "") {
+		return fmt.Sprintf("provider(%s) quota.kind=%s 为账户级 Access-Key 源,须声明 access_key_env/secret_key_env", p.Name, q.Kind)
 	}
 	return ""
-}
-
-// isBearerPlanKind 逐 key bearer 套餐源(GLM/MiniMax/MiMo/OpenCode):凭据即渠道成员自身 key。
-func isBearerPlanKind(k string) bool {
-	return k == QuotaKindGLMPlan || k == QuotaKindMiniMaxPlan ||
-		k == QuotaKindMiMoPlan || k == QuotaKindOpenCodeGo
 }

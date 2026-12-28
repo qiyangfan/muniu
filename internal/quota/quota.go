@@ -16,18 +16,18 @@ import (
 	"time"
 
 	"github.com/solvela/muniu/internal/obskit"
+	"github.com/solvela/muniu/internal/quotakind"
 )
 
-// Kind 值域单一事实点(与 config.QuotaKindDecl / keypool.QuotaKindClaudeOAuth 同值;
-// 装配层传 config 常量,本处常量供包内判定与测试)。
+// Kind 常量兼容既有调用方;值域与运行类别由 quotakind 单源维护。
 const (
-	KindNone        = "none"
-	KindClaudeOAuth = "claude-oauth"
-	KindGLMPlan     = "glm-plan"
-	KindMiniMaxPlan = "minimax-plan"
-	KindMiMoPlan    = "mimo-plan"
-	KindOpenCodeGo  = "opencode-go"
-	KindVolcArk     = "volc-ark"
+	KindNone        = quotakind.KindNone
+	KindClaudeOAuth = quotakind.KindClaudeOAuth
+	KindGLMPlan     = quotakind.KindGLMPlan
+	KindMiniMaxPlan = quotakind.KindMiniMaxPlan
+	KindMiMoPlan    = quotakind.KindMiMoPlan
+	KindOpenCodeGo  = quotakind.KindOpenCodeGo
+	KindVolcArk     = quotakind.KindVolcArk
 )
 
 // 观测来源标签(与 keypool 同值语义;查询器产出恒 active,passive 由捕获路径构造)。
@@ -36,13 +36,11 @@ const (
 	SourceActive  = "active"
 )
 
-// bearerPlanKinds 逐 key 凭据查询的 kind 集合;volc-ark 为账户级(每渠道单查)。
-var bearerPlanKinds = map[string]bool{
-	KindGLMPlan: true, KindMiniMaxPlan: true, KindMiMoPlan: true, KindOpenCodeGo: true,
-}
-
 // IsBearerKind 报告 kind 是否逐 key 查询源(装配层据此决定逐 key 还是单查)。
-func IsBearerKind(kind string) bool { return bearerPlanKinds[kind] }
+func IsBearerKind(kind string) bool {
+	def, ok := quotakind.Lookup(kind)
+	return ok && def.Mode == quotakind.ModePerKey
+}
 
 // Window 归一后的窗口观测:RemainingPercent 为剩余口径 0-100(各源已用口径已换算),
 // ResetAt zero = 源未提供重置时刻(仅百分比档案,单维落库)。

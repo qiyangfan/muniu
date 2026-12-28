@@ -45,10 +45,12 @@ type Runtime struct {
 	registrar *Registrar
 	commands  *CommandExecutor
 
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	done      chan struct{} // Close 时关闭:全部后台循环退出(含预算超时兜底)
-	closeOnce sync.Once     // Close 幂等(重复调用安全)
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	done    chan struct{} // Close 时关闭:全部后台循环退出(含预算超时兜底)
+	mu      sync.Mutex
+	started bool
+	closed  bool
 }
 
 // NewRuntime 构造；Applier 必填。
@@ -95,8 +97,14 @@ func NewLocalRuntime(db *sql.DB, instanceID string, targets CommandTargets, logg
 
 // Start 启动后台循环；managed 三个循环，standalone 无网络循环。
 func (r *Runtime) Start(ctx context.Context) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.started || r.closed {
+		return
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
+	r.started = true
 	if r.snapshot != nil {
 		r.wg.Add(1)
 		go func() { defer r.wg.Done(); r.snapshot.Run(ctx) }()
@@ -120,7 +128,9 @@ func (r *Runtime) Close() {
 	if r == nil || r.done == nil {
 		return // nil/零值 Runtime(未构造)无循环可停
 	}
-	r.closeOnce.Do(func() {
+	r.mu.Lock()
+	if !r.closed {
+		r.closed = true
 		if r.cancel != nil {
 			r.cancel()
 		}
@@ -128,7 +138,8 @@ func (r *Runtime) Close() {
 			r.wg.Wait()
 			close(r.done)
 		}()
-	})
+	}
+	r.mu.Unlock()
 	select {
 	case <-r.done:
 	case <-time.After(closeBudget):

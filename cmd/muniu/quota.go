@@ -21,6 +21,7 @@ import (
 	"github.com/solvela/muniu/internal/keypool"
 	"github.com/solvela/muniu/internal/proxy"
 	"github.com/solvela/muniu/internal/quota"
+	"github.com/solvela/muniu/internal/quotakind"
 	"github.com/solvela/muniu/internal/store"
 )
 
@@ -57,7 +58,11 @@ func newQuotaService(cfg *config.Config, db *sql.DB,
 // quotaDeclared 是否存在任一渠道额度源声明(未声明/none 不计入)。
 func quotaDeclared(providers []config.Provider) bool {
 	for _, p := range providers {
-		if p.Quota != nil && p.Quota.Kind != "" && p.Quota.Kind != config.QuotaKindNone {
+		if p.Quota == nil || p.Quota.Kind == "" {
+			continue
+		}
+		def, ok := quotakind.Lookup(p.Quota.Kind)
+		if !ok || def.Mode != quotakind.ModeNone {
 			return true
 		}
 	}
@@ -66,8 +71,11 @@ func quotaDeclared(providers []config.Provider) bool {
 
 // validateQuotaProvider 对静态声明做启动期凭据/构造预检;动态快照每次 binding 再校验。
 func validateQuotaProvider(p config.Provider) error {
-	if p.Quota == nil || p.Quota.Kind == "" || p.Quota.Kind == config.QuotaKindNone ||
-		p.Quota.Kind == config.QuotaKindClaudeOAuth {
+	if p.Quota == nil || p.Quota.Kind == "" {
+		return nil
+	}
+	if def, ok := quotakind.Lookup(p.Quota.Kind); ok &&
+		(def.Mode == quotakind.ModeNone || def.Mode == quotakind.ModePassive) {
 		return nil
 	}
 	cfg, err := quotaSourceConfig(p)
@@ -83,12 +91,14 @@ func validateQuotaProvider(p config.Provider) error {
 // quotaSourceConfig 额度源凭据/基本配置(明文只存在内存);火山 AK/SK 缺席则 fail-fast。
 func quotaSourceConfig(p config.Provider) (quota.SourceConfig, error) {
 	cfg := quota.SourceConfig{BaseURL: p.BaseURL}
-	if p.Quota != nil && p.Quota.Kind == config.QuotaKindVolcArk {
-		cfg.AccessKey = os.Getenv(p.Quota.AccessKeyEnv)
-		cfg.SecretKey = os.Getenv(p.Quota.SecretKeyEnv)
-		if cfg.AccessKey == "" || cfg.SecretKey == "" {
-			return quota.SourceConfig{}, fmt.Errorf("渠道 %s 的额度凭证环境变量未设置(%s/%s)",
-				p.Name, p.Quota.AccessKeyEnv, p.Quota.SecretKeyEnv)
+	if p.Quota != nil {
+		if def, ok := quotakind.Lookup(p.Quota.Kind); ok && def.Mode == quotakind.ModeAccount {
+			cfg.AccessKey = os.Getenv(p.Quota.AccessKeyEnv)
+			cfg.SecretKey = os.Getenv(p.Quota.SecretKeyEnv)
+			if cfg.AccessKey == "" || cfg.SecretKey == "" {
+				return quota.SourceConfig{}, fmt.Errorf("渠道 %s 的额度凭证环境变量未设置(%s/%s)",
+					p.Name, p.Quota.AccessKeyEnv, p.Quota.SecretKeyEnv)
+			}
 		}
 	}
 	return cfg, nil
@@ -104,10 +114,12 @@ func quotaSources(proxyRef func() *proxy.Proxy, logger *slog.Logger) func() map[
 		providers, pools, clients, revisions := px.TopologyWithClients()
 		out := make(map[string]quota.ChannelBinding)
 		for _, p := range providers {
-			if p.Quota != nil && p.Quota.Kind == config.QuotaKindClaudeOAuth {
-				// 被动源注册其当前 kind,让后台档案队列在持久化前能淘汰热替换的旧事件。
-				out[p.Name] = quota.ChannelBinding{Kind: p.Quota.Kind, Revision: revisions[p.Name]}
-				continue
+			if p.Quota != nil {
+				if def, ok := quotakind.Lookup(p.Quota.Kind); ok && def.Mode == quotakind.ModePassive {
+					// 被动源注册其当前 kind,让后台档案队列在持久化前能淘汰热替换的旧事件。
+					out[p.Name] = quota.ChannelBinding{Kind: p.Quota.Kind, Revision: revisions[p.Name]}
+					continue
+				}
 			}
 			pool := pools[p.Name]
 			if pool == nil {
@@ -125,8 +137,11 @@ func quotaSources(proxyRef func() *proxy.Proxy, logger *slog.Logger) func() map[
 // quotaBinding 从当前 provider 与池快照构造单渠道查询绑定。
 func quotaBinding(logger *slog.Logger, p config.Provider, pool *keypool.Pool,
 	client *http.Client, topologyRevision string) (quota.ChannelBinding, bool) {
-	if p.Quota == nil || p.Quota.Kind == "" || p.Quota.Kind == config.QuotaKindNone ||
-		p.Quota.Kind == config.QuotaKindClaudeOAuth {
+	if p.Quota == nil || p.Quota.Kind == "" {
+		return quota.ChannelBinding{}, false
+	}
+	def, known := quotakind.Lookup(p.Quota.Kind)
+	if known && (def.Mode == quotakind.ModeNone || def.Mode == quotakind.ModePassive) {
 		return quota.ChannelBinding{}, false
 	}
 	cfg, err := quotaSourceConfig(p)
@@ -140,7 +155,7 @@ func quotaBinding(logger *slog.Logger, p config.Provider, pool *keypool.Pool,
 		return quota.ChannelBinding{}, false
 	}
 	b := quota.ChannelBinding{Kind: p.Quota.Kind, Querier: q,
-		AccountLevel: p.Quota.Kind == config.QuotaKindVolcArk}
+		AccountLevel: def.Mode == quotakind.ModeAccount}
 	if quota.IsBearerKind(p.Quota.Kind) {
 		b.Keys = activeQuotaKeys(pool)
 	}
@@ -324,7 +339,11 @@ func quotaWindowRecords(rows []store.MemberQuotaRow) []keypool.WindowRecord {
 
 // providerQuotaKind 渠道额度源种类投影:未声明或 none 返回空串(无源不观测)。
 func providerQuotaKind(prov config.Provider) string {
-	if prov.Quota == nil || prov.Quota.Kind == config.QuotaKindNone {
+	if prov.Quota == nil {
+		return ""
+	}
+	def, ok := quotakind.Lookup(prov.Quota.Kind)
+	if ok && def.Mode == quotakind.ModeNone {
 		return ""
 	}
 	return prov.Quota.Kind
@@ -336,8 +355,10 @@ func quotaKeepSet(pool *keypool.Pool, prov config.Provider) map[string]bool {
 	for _, id := range pool.KeyIDs() {
 		keep[id] = true
 	}
-	if prov.Quota != nil && prov.Quota.Kind == config.QuotaKindVolcArk {
-		keep[store.AccountQuotaMemberID] = true
+	if prov.Quota != nil {
+		if def, ok := quotakind.Lookup(prov.Quota.Kind); ok && def.Mode == quotakind.ModeAccount {
+			keep[store.AccountQuotaMemberID] = true
+		}
 	}
 	return keep
 }

@@ -8,6 +8,8 @@ package keypool
 import (
 	"sort"
 	"time"
+
+	"github.com/solvela/muniu/internal/quotakind"
 )
 
 // Strategy 调度策略声明;值域与 config.KeyStrategyDecl 同源(装配层传 config 常量)。
@@ -26,9 +28,8 @@ const (
 	StrategySoonestReset Strategy = "soonest_reset"
 )
 
-// QuotaKindClaudeOAuth 渠道额度源声明值(keypool 不 import config,装配传 config 同值常量);
-// 仅该源声明的渠道启用订阅 429 证据冷却,其余源声明下 429 行为与现状一致。
-const QuotaKindClaudeOAuth = "claude-oauth"
+// QuotaKindClaudeOAuth 兼容既有装配常量;来源行为由 quotakind 单源维护。
+const QuotaKindClaudeOAuth = quotakind.KindClaudeOAuth
 
 // 观测来源标签(档案只存事实;排序与新鲜期判定不区分来源)。
 const (
@@ -375,7 +376,8 @@ func (p *Pool) balanceProxyLocked() map[string]float64 {
 // 返回是否采用证据;未采用时调用方走既有指数阶梯。只改池的跨请求记忆,与欠费桶先例同构,
 // 错误分类/换道判定已在此前走完,零扰动。
 func (p *Pool) enterEvidenceRateCooldownLocked(st *keyState, now time.Time) bool {
-	if p.quotaKind != QuotaKindClaudeOAuth {
+	def, ok := quotakind.Lookup(p.quotaKind)
+	if !ok || !def.SubscriptionCooldown {
 		return false
 	}
 	reset, ok := earliestFutureReset(p.windows[st.id], now, defaultFreshness)
