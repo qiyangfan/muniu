@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import {
   Activity,
   ClipboardList,
@@ -23,16 +23,6 @@ import { Input } from "./components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle } from "./components/ui/card";
 import { ErrorAlert } from "./components/error-alert";
 import { FormRow } from "./components/form-row";
-import Overview from "./pages/Overview";
-import Keys from "./pages/Keys";
-import Usage from "./pages/Usage";
-import Providers from "./pages/Providers";
-import Pricing from "./pages/Pricing";
-import Balances from "./pages/Balances";
-import Quotas from "./pages/Quotas";
-import OAuthAccounts from "./pages/OAuthAccounts";
-import Audit from "./pages/Audit";
-import Runtime from "./pages/Runtime";
 
 // readOidcError 读取联邦回调失败文案(首渲染即用,避免 effect 内 setState)。
 function readOidcError(): string {
@@ -173,6 +163,49 @@ type TabKey =
   | "audit"
   | "runtime";
 
+const PAGE_LOADERS = {
+  overview: () => import("./pages/Overview"),
+  keys: () => import("./pages/Keys"),
+  usage: () => import("./pages/Usage"),
+  providers: () => import("./pages/Providers"),
+  oauth: () => import("./pages/OAuthAccounts"),
+  balances: () => import("./pages/Balances"),
+  quotas: () => import("./pages/Quotas"),
+  pricing: () => import("./pages/Pricing"),
+  audit: () => import("./pages/Audit"),
+  runtime: () => import("./pages/Runtime"),
+};
+
+function PageLoadFailure() {
+  return (
+    <div className="space-y-4">
+      <ErrorAlert text="页面加载失败，请刷新后重试。" />
+      <Button onClick={() => window.location.reload()}>重试</Button>
+    </div>
+  );
+}
+
+function loadPage(key: TabKey) {
+  return PAGE_LOADERS[key]().catch(() => ({ default: PageLoadFailure }));
+}
+
+const PAGES = {
+  overview: lazy(() => loadPage("overview")),
+  keys: lazy(() => loadPage("keys")),
+  usage: lazy(() => loadPage("usage")),
+  providers: lazy(() => loadPage("providers")),
+  oauth: lazy(() => loadPage("oauth")),
+  balances: lazy(() => loadPage("balances")),
+  quotas: lazy(() => loadPage("quotas")),
+  pricing: lazy(() => loadPage("pricing")),
+  audit: lazy(() => loadPage("audit")),
+  runtime: lazy(() => loadPage("runtime")),
+};
+
+function preloadPage(key: TabKey): void {
+  void loadPage(key);
+}
+
 export default function App() {
   const [actor, setActor] = useState<AdminActor | null>(null);
   const [checking, setChecking] = useState(true);
@@ -187,7 +220,10 @@ export default function App() {
     api
       .whoami()
       .then((a) => {
-        if (live) setActor(a);
+        if (live) {
+          preloadPage(a.scope === "TENANT" ? "usage" : "overview");
+          setActor(a);
+        }
       })
       .catch((e) => {
         if (live && (!(e instanceof ApiError) || e.status !== 401)) setProbeError(errorMessage(e));
@@ -222,9 +258,22 @@ export default function App() {
         <Button onClick={() => window.location.reload()}>重试</Button>
       </div>
     );
-  if (!actor) return <Login onOk={setActor} />;
+  if (!actor)
+    return (
+      <Login
+        onOk={(a) => {
+          preloadPage(a.scope === "TENANT" ? "usage" : "overview");
+          setActor(a);
+        }}
+      />
+    );
 
   // 导航与操作按管理范围过滤;执行侧 403/404 才是授权事实,这里只是体验。
+  const selectTab = (key: TabKey) => {
+    preloadPage(key);
+    setTab(key);
+  };
+  const ActivePage = PAGES[activeTab];
   const visibleTabs = isTenant ? TABS.filter((t) => t.key === "keys" || t.key === "usage") : TABS;
 
   const themeToggle = (
@@ -287,7 +336,9 @@ export default function App() {
               size="sm"
               variant={activeTab === t.key ? "default" : "ghost"}
               aria-current={activeTab === t.key ? "page" : undefined}
-              onClick={() => setTab(t.key)}
+              onPointerEnter={() => preloadPage(t.key)}
+              onFocus={() => preloadPage(t.key)}
+              onClick={() => selectTab(t.key)}
               className="shrink-0 whitespace-nowrap"
             >
               <span className="hidden lg:inline">{t.label}</span>
@@ -305,16 +356,18 @@ export default function App() {
         </div>
       </header>
       <main className="mx-auto w-full max-w-6xl p-4 pb-24 md:p-6 md:pb-6">
-        {activeTab === "overview" && <Overview />}
-        {activeTab === "keys" && <Keys />}
-        {activeTab === "usage" && <Usage />}
-        {activeTab === "providers" && <Providers />}
-        {activeTab === "oauth" && <OAuthAccounts />}
-        {activeTab === "balances" && <Balances />}
-        {activeTab === "quotas" && <Quotas />}
-        {activeTab === "pricing" && <Pricing />}
-        {activeTab === "audit" && <Audit />}
-        {activeTab === "runtime" && <Runtime />}
+        <Suspense
+          fallback={
+            <div
+              className="grid min-h-48 place-items-center text-sm text-muted-foreground"
+              role="status"
+            >
+              正在加载页面…
+            </div>
+          }
+        >
+          <ActivePage />
+        </Suspense>
       </main>
       {/* 移动端使用底部导航，并为 iOS 安全区留出空间。 */}
       <nav
@@ -331,7 +384,9 @@ export default function App() {
                   key={t.key}
                   variant="ghost"
                   aria-current={active ? "page" : undefined}
-                  onClick={() => setTab(t.key)}
+                  onPointerEnter={() => preloadPage(t.key)}
+                  onFocus={() => preloadPage(t.key)}
+                  onClick={() => selectTab(t.key)}
                   className={cn(
                     "h-auto flex-col gap-1 rounded-none py-2 text-xs",
                     isTenant ? "w-full px-1" : "min-w-14 shrink-0 px-2",

@@ -30,6 +30,7 @@ const artifacts = process.env.SIZE_DIR ?? "dist";
 const config = JSON.parse(await readFile(`${root}.size-limit.json`, "utf8"));
 const resolvePath = (f) => (f.startsWith("/") ? f : `${root}${f}`);
 let bad = false;
+const coveredFiles = new Set();
 for (const check of config["size-limit"]) {
   const files = [];
   const pattern = check.path.replace(/^dist\//, `${artifacts}/`);
@@ -40,6 +41,7 @@ for (const check of config["size-limit"]) {
     bad = true;
     continue;
   }
+  for (const file of files) coveredFiles.add(file);
   const size = (await Promise.all(files.map(gzipSize))).reduce((a, b) => a + b, 0);
   const pass = size <= limit;
   if (!pass) bad = true;
@@ -47,15 +49,14 @@ for (const check of config["size-limit"]) {
     `size gate ${pass ? "PASS" : "FAIL"}: ${check.name} ${size} B / ${limit} B(${files.length} 个文件)`,
   );
 }
-if (!bad) {
-  // 产物文件数兜底:多出来的 chunk 说明入口被拆分,门禁覆盖范围需同步更新
-  const all = [];
-  for await (const f of glob(`${artifacts}/assets/*`, { cwd: root })) all.push(f);
-  if (all.length > config["size-limit"].length) {
-    console.log(
-      `size gate FAIL: ${artifacts}/assets 下有 ${all.length} 个产物,配置只覆盖 ${config["size-limit"].length} 个`,
-    );
-    bad = true;
-  }
+// 所有限制的 glob 合起来必须覆盖 assets 下全部产物;入口也会被全量 JS glob 重复覆盖。
+const all = [];
+for await (const file of glob(`${artifacts}/assets/*`, { cwd: root })) all.push(resolvePath(file));
+const uncovered = all.filter((file) => !coveredFiles.has(file));
+if (uncovered.length > 0) {
+  console.log(
+    `size gate FAIL: assets 下有未纳入门禁的产物(${uncovered.map((file) => file.slice(file.lastIndexOf("/") + 1)).join(", ")})`,
+  );
+  bad = true;
 }
 process.exit(bad ? 1 : 0);
