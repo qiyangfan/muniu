@@ -52,7 +52,13 @@
 | Astron(讯飞) | `https://maas-coding-api.cn-huabei-1.xf-yun.com/v1` | openai⚠ | — | 订阅制 Coding Plan |
 | BaiLing(蚂蚁) | `https://api.ant-ling.com/v1` | openai⚠ | — | |
 | xAI Grok | `https://api.x.ai/v1` | openai | grok-4.5 | 另有 OAuth 托管形态(网关场景不适用) |
-| Gemini(官方兼容层) | `https://generativelanguage.googleapis.com/v1beta/openai` | openai⚠ | gemini-flash | 协议矩阵裁决:走兼容层而非原生桥接;冒烟待实证 |
+
+## Gemini 原生协议
+
+- Base URL：`https://generativelanguage.googleapis.com/v1beta`
+- 适配器：`gemini`；鉴权通过 `x-goog-api-key` 请求头。
+- 已验证模型：`gemini-3.5-flash-lite`。2026-12-29 原生冒烟覆盖翻译出站和原生直通的流式、非流式路径；`gemini-2.5-flash` 对新用户返回 404，不再作为推荐模型。
+- 官方接口文档：<https://ai.google.dev/api/generate-content>
 
 ## B. Anthropic 分支官方端点(经 anthropic 桥接组合)
 

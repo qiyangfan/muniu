@@ -43,4 +43,4 @@
 ## 7. 范围外(关联记录,不在本仓)
 
 - [x] 7.1 控制面产品立项(边界外——另立仓库):用户体系/钱包账本(管理员手工入账兜底)/`PaymentProvider` 抽象与 mock/渠道与价目下发 API/PG 权威存储(**已落地:锦官 jinguan 仓,2026-09-12 五 change 实施,三管子端点 /control/v1/pricing、/control/v1/key-revocations、/ingest/usage 已与本仓对接联调**)
-- [!] 7.2 真实支付 PSP adapter(阻塞:边界外——待商业验证;此前不写支付代码)(待商业验证后,实现一个 provider + 契约测试;此前不写支付代码)
+- [x] 7.2 真实支付 PSP adapter 已销项(2026-12-29 owner 裁决:本仓明确不做支付接入;不实现 provider 或契约测试)

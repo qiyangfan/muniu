@@ -31,7 +31,8 @@ type Preset struct {
 }
 
 // catalog 目录本体：声明顺序即 API 输出顺序，国内官方、国际官方、本地运行时。
-// 鉴权一律 Bearer，anthropic 除外，用 x-api-key 由桥接内部处理；星火为「APIKey:APISecret」拼串，见 note。
+// 鉴权由适配器按厂商契约处理；Anthropic 分支由 auth 声明，Gemini 原生用 x-goog-api-key。
+// 星火为「APIKey:APISecret」拼串，见 note。
 var catalog = []Preset{
 	{
 		Alias: "deepseek", Display: "DeepSeek", Group: GroupDomestic,
@@ -149,9 +150,9 @@ var catalog = []Preset{
 	},
 	{
 		Alias: "gemini", Display: "Google Gemini", Group: GroupGlobal,
-		Adapter: "openai", BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", Env: "GEMINI_API_KEY",
-		Docs: "https://ai.google.dev/gemini-api/docs/openai", Models: []string{"gemini-2.5-flash"},
-		Note: "官方 OpenAI 兼容层(beta);未经真上游冒烟实证,中国大陆网络不可直连",
+		Adapter: "gemini", BaseURL: "https://generativelanguage.googleapis.com/v1beta", Env: "GEMINI_API_KEY",
+		Docs: "https://ai.google.dev/api/generate-content", Models: []string{"gemini-3.5-flash-lite"},
+		Note: "Google 原生 Gemini 协议;已通过官方真上游冒烟",
 	},
 	{
 		Alias: "xai", Display: "xAI(Grok)", Group: GroupGlobal,

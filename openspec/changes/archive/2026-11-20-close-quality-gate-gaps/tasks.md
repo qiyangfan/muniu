@@ -14,7 +14,7 @@
 
 - [x] 3.1 govulncheck 移入 security.yml（无 `if: go`、周排程）
 - [x] 3.2 syft SBOM 作业（CycloneDX + artifact）
-- [ ] 3.3 推送后 CI 实跑（外部账单/授权）
+- [x] 3.3 推送后 CI 实跑（2026-12-29 commit `98254d9` 的 `ci`、`security`、`codeql` workflow 均成功；`ci` 中 `fuzz`、`check` job 跳过）
 
 ## 4. 验证
 

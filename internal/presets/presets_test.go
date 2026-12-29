@@ -26,6 +26,20 @@ var validGroups = map[string]bool{
 	presets.GroupDomestic: true, presets.GroupGlobal: true, presets.GroupLocal: true,
 }
 
+func TestCatalog_Gemini使用原生协议预设(t *testing.T) {
+	for _, p := range presets.Catalog() {
+		if p.Alias != "gemini" {
+			continue
+		}
+		if p.Adapter != "gemini" || p.BaseURL != "https://generativelanguage.googleapis.com/v1beta" ||
+			p.Env != "GEMINI_API_KEY" || len(p.Models) != 1 || p.Models[0] != "gemini-3.5-flash-lite" {
+			t.Fatalf("Gemini 预设未使用已验证的原生端点: %+v", p)
+		}
+		return
+	}
+	t.Fatal("Gemini 预设缺失")
+}
+
 // TestCatalog_字段自洽 目录逐条字段契约：唯一别名、合法 URL、https 文档、大写下划线 env、合法分组。
 func TestCatalog_字段自洽(t *testing.T) {
 	seenAlias := map[string]bool{}
